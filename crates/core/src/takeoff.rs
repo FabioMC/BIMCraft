@@ -648,64 +648,96 @@ pub fn eval(m: &Model, t: &Takeoff) -> Result<Eval, String> {
             sum.note = Some("no layers");
             sum.ids.insert(*id);
         }
+        // The portions counted, each with the build-up it stands with in the last phase and
+        // the net area it covers, mm²: the whole element, or — where the rooms of the last
+        // phase cut it into regions — each region with its own composition where it has
+        // one, and what no region covers (under the walls standing then) with the
+        // element's. A wall's stretch takes its share of the wall's net area by length, so
+        // its openings are spread along it as the whole wall's are.
+        let portions: Vec<(Cow<'_, [Layer]>, f64, bool)> = match crate::room_outline::regions_at(m, e, None) {
+            Some(regions) if !regions.is_empty() => {
+                let mut portions: Vec<(Cow<'_, [Layer]>, f64, bool)> = Vec::new();
+                let mut covered = 0.0;
+                for region in regions {
+                    let share = match e {
+                        Element::Wall(w) => {
+                            let length = w.start.dist(w.end);
+                            if length > 0.0 { area.net * region.length() / length } else { 0.0 }
+                        }
+                        _ => region.area().max(0.0),
+                    };
+                    covered += share;
+                    portions.push((crate::room_outline::region_layers(m, e, region, None), share, false));
+                }
+                let rest = area.net - covered;
+                if rest > 1.0 {
+                    portions.push((layers.clone(), rest, false));
+                }
+                portions
+            }
+            _ => vec![(layers.clone(), area.net, true)],
+        };
         // What each layer holds of the places the element shares, where elements cut each other by material.
         let changes = crate::view3d::weave::changes(m, *id);
-        for (k, layer) in layers.iter().enumerate() {
-            // A floor layer marked demolished in the last phase's composition is work coming
-            // down, not material standing: it is not counted here, and its recorded state is
-            // what distinguishes demolition from a modelling correction.
-            if layer.demolished {
-                continue;
-            }
-            if layer.material.trim().is_empty() {
-                warnings.insert(format!("{id}: a layer of {cat} type `{type_name}` has no material (`layer_without_material`)"));
-                continue;
-            }
-            let area_m2 = layer_area(area.net, layer, changes.get(&Some(k)).copied()) / 1e6;
-            let mass = m.materials.get(&layer.material).map(|mat| Mass { density: mat.density, per_area: mat.mass_per_m2 });
-            let volume_m3 = area_m2 * (layer.thickness / 1000.0);
-            let kg = match mass.filter(Mass::known) {
-                Some(mass) => Some(mass.of(area_m2, layer.thickness)),
-                None => {
-                    warnings.insert(format!("material `{}` has no density: its mass is not counted", layer.material));
-                    None
+        for (portion_layers, portion_area, woven) in &portions {
+            for (k, layer) in portion_layers.iter().enumerate() {
+                // A floor layer marked demolished in the last phase's composition is work coming
+                // down, not material standing: it is not counted here, and its recorded state is
+                // what distinguishes demolition from a modelling correction.
+                if layer.demolished {
+                    continue;
                 }
-            };
-            let thickness = match t.by {
-                By::Material => 0,
-                _ => (layer.thickness * 1000.0).round() as i64,
-            };
-            let function = match t.by {
-                By::Material => String::new(),
-                _ => function_name(layer.function).to_string(),
-            };
-            let type_key = match t.by {
-                By::Type => type_name.to_string(),
-                _ => String::new(),
-            };
-            let category_key = match t.by {
-                By::Material => String::new(),
-                _ => cat.to_string(),
-            };
-            let key = Key {
-                material: layer.material.clone(),
-                side: String::new(),
-                thickness,
-                function,
-                type_name: type_key,
-                category: category_key,
-            };
-            let sum = sums.entry(key).or_default();
-            sum.add(Fact {
-                area: Some(area_m2),
-                volume: volume_m3,
-                mass: kg,
-                layer: Some(layer),
-                side: "",
-                category: cat,
-                type_name,
-                id: *id,
-            });
+                if layer.material.trim().is_empty() {
+                    warnings.insert(format!("{id}: a layer of {cat} type `{type_name}` has no material (`layer_without_material`)"));
+                    continue;
+                }
+                let area_m2 =
+                    if *woven { layer_area(*portion_area, layer, changes.get(&Some(k)).copied()) / 1e6 } else { portion_area / 1e6 };
+                let mass = m.materials.get(&layer.material).map(|mat| Mass { density: mat.density, per_area: mat.mass_per_m2 });
+                let volume_m3 = area_m2 * (layer.thickness / 1000.0);
+                let kg = match mass.filter(Mass::known) {
+                    Some(mass) => Some(mass.of(area_m2, layer.thickness)),
+                    None => {
+                        warnings.insert(format!("material `{}` has no density: its mass is not counted", layer.material));
+                        None
+                    }
+                };
+                let thickness = match t.by {
+                    By::Material => 0,
+                    _ => (layer.thickness * 1000.0).round() as i64,
+                };
+                let function = match t.by {
+                    By::Material => String::new(),
+                    _ => function_name(layer.function).to_string(),
+                };
+                let type_key = match t.by {
+                    By::Type => type_name.to_string(),
+                    _ => String::new(),
+                };
+                let category_key = match t.by {
+                    By::Material => String::new(),
+                    _ => cat.to_string(),
+                };
+                let key = Key {
+                    material: layer.material.clone(),
+                    side: String::new(),
+                    thickness,
+                    function,
+                    type_name: type_key,
+                    category: category_key,
+                };
+                let sum = sums.entry(key).or_default();
+                sum.add(Fact {
+                    area: Some(area_m2),
+                    volume: volume_m3,
+                    mass: kg,
+                    layer: Some(layer),
+                    side: "",
+                    category: cat,
+                    type_name,
+                    id: *id,
+                });
+            }
         }
         // Its framing, where it has some: its studs, joists or rafters as the framing type lays them out (`framing::of`),
         // linear timber with a section and a length, and so a volume and a mass but no area. Their material may be the

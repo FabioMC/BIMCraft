@@ -546,6 +546,7 @@ impl Model {
             joined_by: Vec::new(),
             void_cuts: Vec::new(),
             compositions: Vec::new(),
+            outlines: Vec::new(),
             shaft_exclusions: Vec::new(),
         }
     }

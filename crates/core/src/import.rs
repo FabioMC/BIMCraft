@@ -3123,6 +3123,7 @@ fn from_file(file: &File, name: &str, seed: u64, budget: &Budget) -> Result<Impo
             imported: None,
             sweeps: Vec::new(),
             compositions: Vec::new(),
+            outlines: Vec::new(),
             reveals: Vec::new(),
         };
         let id = m.insert(Element::Wall(wall));
@@ -3378,6 +3379,7 @@ fn from_file(file: &File, name: &str, seed: u64, budget: &Budget) -> Result<Impo
                 void_cuts: Vec::new(),
                 shaft_exclusions: Vec::new(),
                 compositions: Vec::new(),
+                outlines: Vec::new(),
             };
             // What doesn't fold into planes, or folds into others (a step, which a shape can't make), comes in as before: by
             // its largest face turned up.
@@ -3457,6 +3459,7 @@ fn from_file(file: &File, name: &str, seed: u64, budget: &Budget) -> Result<Impo
             void_cuts: Vec::new(),
             shaft_exclusions: Vec::new(),
             compositions: Vec::new(),
+            outlines: Vec::new(),
         };
         let fid = m.insert(Element::Floor(floor));
         from.insert(fid, who(id));
@@ -3524,6 +3527,7 @@ fn from_file(file: &File, name: &str, seed: u64, budget: &Budget) -> Result<Impo
             joined_by: Vec::new(),
             void_cuts: Vec::new(),
             compositions: Vec::new(),
+            outlines: Vec::new(),
         }));
         from.insert(cid, who(id));
         origin.entry(id).or_insert(cid);
@@ -6387,6 +6391,7 @@ fn ceiling_from(m: &Model, faces: &[Vec<P3>]) -> Option<Result<CeilingRead, &'st
             joined_by: Vec::new(),
             void_cuts: Vec::new(),
             compositions: Vec::new(),
+            outlines: Vec::new(),
         };
         let shape = m.ceiling_shape(&made).ok()??;
         // Every corner of every underside lies on the one worked out, and on nothing past it.

@@ -759,7 +759,18 @@ pub const MAX_SLOPE: f64 = 75.0;
 /// 75: a ceiling's composition snapshots by phase (`Ceiling::compositions`: layers, underside offset and grid per phase); a
 /// build that reads up to 74 would leave them out of a file and draw every ceiling as its type. A file of 74 holds none and
 /// needs no step.
-pub const FORMAT: u32 = 75;
+///
+/// 76: a composition snapshot's layer may be marked new in its phase (`Layer::new`), as it may be marked
+/// demolished; a build that reads up to 75 refuses the field and the whole model with it. A file of 75 holds
+/// no such mark and needs no step: a layer new in its phase is read from the build-up before it.
+///
+/// 77 is spoken for by the beam-top finish work in an open pull request, and 78 by a floor's, a ceiling's
+/// or a wall's outline snapshot by phase (`outlines`: the regions the rooms of a phase cut it into, each
+/// with a composition of its own where the designer gave it one); which number this change keeps is the
+/// next free one in the order the two merge, so a build that reads up to 76 — or up to 77 without this —
+/// would leave the snapshots out of a file and lose them on save. A file of before holds none and needs
+/// no step: without a snapshot an element is one region, as it always was.
+pub const FORMAT: u32 = 78;
 /// The most a newel at a landing runs down below it, mm.
 pub const MAX_LANDING_DROP: f64 = 3000.0;
 /// How far past the model a level reaches without an extent of its own, mm.
@@ -1333,6 +1344,10 @@ pub struct Wall {
     /// has never had one, which uses its WallType in every phase exactly as before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub compositions: Vec<WallComposition>,
+    /// Its outline snapshots by phase ([`OutlineSnapshot`]): the stretches along its line the rooms
+    /// of a phase cut it into. Empty, it is one stretch in every phase, as it always was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outlines: Vec<OutlineSnapshot>,
     /// Its reveals: grooves the same profile families cut along its faces ([`crate::walls::sweeps::reveals`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reveals: Vec<crate::walls::sweeps::reveals::WallReveal>,
@@ -1537,6 +1552,68 @@ pub struct Layer {
     /// are never demolished. Absent in files written before it, which read as not demolished.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub demolished: bool,
+    /// Marked new in the phase of the composition snapshot holding it, as `demolished` marks
+    /// one coming down there: the layer is drawn with the new-work override in that phase
+    /// and stands as existing work in the ones after. The mark is the designer's word for
+    /// the case the build-up alone cannot tell — a layer taken down and one like it laid
+    /// again without the demolition marked, or a layer adjusted in place that is in truth
+    /// replaced. Unmarked, a layer that was not standing in the phase before its snapshot
+    /// is new there all the same ([`classify_layers`]). Only meaningful in an instance
+    /// composition; a type's layers are never new. Absent in files written before it,
+    /// which read as not marked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new: bool,
+}
+
+/// What a composition snapshot's layer is in a phase, for the drawing and the counting:
+/// standing from before, laid in that phase, or marked to come down in it. The wall is
+/// where it is read first; the classification itself is of any build-up, so the other
+/// compositions take it as they come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerStatus {
+    Existing,
+    New,
+    Demolished,
+}
+
+/// Each layer of `current` classified against the build-up standing at the end of the
+/// phase before its snapshot (`previous`, demolished layers already gone from it): one
+/// marked demolished is [`LayerStatus::Demolished`], one marked new is
+/// [`LayerStatus::New`], and an unmarked one is new exactly where no like layer stood
+/// before — same function, material and thickness, each standing layer answering for
+/// one. So a finish added in a phase is new there and existing after, a finish demolished
+/// in one phase and laid again like it in the next is new there (the demolished one no
+/// longer stands to answer for it), and a build-up carried over unchanged is existing
+/// throughout, snapshot or none. What the build-up cannot tell — a layer replaced by one
+/// like it with no demolition marked — the designer's `new` mark says.
+pub fn classify_layers(current: &[Layer], previous: &[Layer]) -> Vec<LayerStatus> {
+    let mut standing: Vec<&Layer> = previous.iter().filter(|l| !l.demolished).collect();
+    current
+        .iter()
+        .map(|layer| {
+            if layer.demolished {
+                return LayerStatus::Demolished;
+            }
+            // A marked layer does not spend a standing one: the layer it replaces may
+            // still be answered for by the rest of the build-up as it stands.
+            if layer.new {
+                return LayerStatus::New;
+            }
+            match standing.iter().position(|before| {
+                before.function == layer.function
+                    && before.material == layer.material
+                    && (before.thickness - layer.thickness).abs() <= TOL
+                    && before.framed == layer.framed
+                    && before.variable == layer.variable
+            }) {
+                Some(at) => {
+                    standing.remove(at);
+                    LayerStatus::Existing
+                }
+                None => LayerStatus::New,
+            }
+        })
+        .collect()
 }
 
 /// Where a layer of a type is variable: its index, and how thick the layers above it and below it are, mm.
@@ -1869,11 +1946,45 @@ impl Wall {
     /// type's layers, else — a type that holds only its thickness — one structure layer as
     /// thick as the type, of no material, as Edit Type shows it.
     pub fn seeded_layers(&self, phases: &[String], phase: &str, wall_type: &WallType) -> Vec<Layer> {
-        let layers = self.composition_at(phases, phase, wall_type);
-        if layers.is_empty() && self.snapshot_at(phases, phase).is_none() {
-            vec![Layer { function: Function::Structure, material: String::new(), thickness: wall_type.thickness, ..Default::default() }]
-        } else {
-            layers.into_owned()
+        self.seeded_layers_with(phases, phase, wall_type, &[])
+    }
+
+    /// The build-up an editor starts from in `phase` while the designer is configuring
+    /// several phases in one sitting: `pending` holds the phases already edited there and
+    /// not yet applied, each standing in for the snapshot of its phase. Marking a finish
+    /// demolished in Demolition and moving on to New Construction in the same sitting
+    /// therefore seeds New Construction without it — the structure standing, as it does
+    /// once the demolition has been applied. A wall with no snapshot in force and none
+    /// pending still seeds from its type, implicit structure and all.
+    pub fn seeded_layers_with(&self, phases: &[String], phase: &str, wall_type: &WallType, pending: &[WallComposition]) -> Vec<Layer> {
+        let at = phases.iter().position(|p| p == phase);
+        let effective = at.and_then(|at| {
+            self.compositions
+                .iter()
+                .filter(|c| !pending.iter().any(|p| p.phase == c.phase))
+                .chain(pending.iter())
+                .filter_map(|c| phases.iter().position(|p| p == &c.phase).map(|i| (i, c)))
+                .filter(|(i, _)| *i <= at)
+                .max_by_key(|(i, _)| *i)
+                .map(|(_, c)| c)
+        });
+        match effective {
+            // A `new` mark belongs to its snapshot's phase, as a demolished layer does:
+            // seeded into a later phase, the layer stands as existing work there, and
+            // writing that phase does not carry the mark forward to say it is new again.
+            Some(c) => {
+                let mut layers = layers_standing(&c.phase, phase, &c.layers).into_owned();
+                if c.phase != phase {
+                    for layer in &mut layers {
+                        layer.new = false;
+                    }
+                }
+                layers
+            }
+            None if wall_type.layers.is_empty() => {
+                vec![Layer { function: Function::Structure, material: String::new(), thickness: wall_type.thickness, ..Default::default() }]
+            }
+            None => wall_type.layers.clone(),
         }
     }
 
@@ -1890,6 +2001,11 @@ impl Wall {
         if composition.layers.iter().any(|l| l.function == Function::Structure && l.demolished) {
             return Some(
                 "a structure layer cannot be demolished in a snapshot; demolishing the structure demolishes the wall whole".into(),
+            );
+        }
+        if composition.layers.iter().any(|l| l.function == Function::Structure && l.new) {
+            return Some(
+                "a structure layer cannot be marked new in a snapshot; the structure stands, adjusted as a retrofit adjusts it".into(),
             );
         }
         let kept = if wall_type.layers.is_empty() { vec![(false, false)] } else { structure_of(&wall_type.layers) };
@@ -1934,6 +2050,73 @@ impl Wall {
         }
         self.compositions.sort_by_key(|c| phases.iter().position(|p| p == &c.phase).unwrap_or(at));
         Ok(())
+    }
+}
+
+/// One sitting of configuring a wall's phases, in whatever order the designer visits
+/// them: there is no right sequence in a project whose phases live in one file. Only a
+/// phase the designer actually changed from what it was seeded with is held as edited;
+/// a phase merely looked at is seeded afresh every time it is entered, from the phases
+/// edited so far and the snapshots already in the model. So a finish marked demolished
+/// in Demolition is out of New Construction's list whether Existing was edited first,
+/// New Construction was looked at first, or the demolition was marked before anything
+/// else — and a finish the designer added in a later phase stands as they made it,
+/// whichever phase they go on to edit. The structure stands in every phase's list: a
+/// snapshot may adjust it, never demolish it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WallCompositionDraft {
+    /// The phases changed in this sitting, one composition each. Their `core_offset`
+    /// is none: where the core stands is settled when a snapshot is written
+    /// ([`Wall::set_composition`]), never by the sitting.
+    edited: Vec<WallComposition>,
+    /// What the phase being shown was seeded with, before any edit made there: leaving
+    /// it unchanged holds nothing, leaving it changed holds the edit.
+    shown: Option<WallComposition>,
+}
+
+impl WallCompositionDraft {
+    /// The build-up to show in `phase`: the edit made there earlier in this sitting
+    /// where there is one, else what stands there once the phases edited so far are
+    /// taken into account — a finish demolished in an earlier phase is not in it, and
+    /// the structure is.
+    pub fn enter(&mut self, wall: &Wall, phases: &[String], phase: &str, wall_type: &WallType) -> Vec<Layer> {
+        let others: Vec<WallComposition> = self.edited.iter().filter(|c| c.phase != phase).cloned().collect();
+        let layers = wall.seeded_layers_with(phases, phase, wall_type, &others);
+        self.shown = Some(WallComposition::new(phase.into(), layers.clone()));
+        match self.edited.iter().find(|c| c.phase == phase) {
+            Some(c) => c.layers.clone(),
+            None => layers,
+        }
+    }
+
+    /// Leaving the phase being shown with `composition` as it now stands: changed from
+    /// its seed, it is held as edited in this sitting; unchanged, nothing is held for
+    /// it, so entering it again seeds it afresh from the phases edited by then.
+    pub fn leave(&mut self, composition: WallComposition) {
+        self.edited.retain(|c| c.phase != composition.phase);
+        if self.shown.as_ref() != Some(&composition) {
+            self.edited.push(composition);
+        }
+        self.shown = None;
+    }
+
+    /// Whether `composition`, as the phase being shown now stands, differs from its seed.
+    pub fn changed(&self, composition: &WallComposition) -> bool {
+        self.shown.as_ref() != Some(composition)
+    }
+
+    /// Whether a phase at or before `phase` was edited in this sitting.
+    pub fn edited_at_or_before(&self, phases: &[String], phase: &str) -> bool {
+        let at = phases.iter().position(|p| p == phase);
+        self.edited.iter().any(|c| phases.iter().position(|p| p == &c.phase) <= at)
+    }
+
+    /// The phases edited in this sitting, in phase order, for Apply to write. A phase
+    /// merely looked at is not among them and is never written.
+    pub fn edited_in_phase_order(&self, phases: &[String]) -> Vec<WallComposition> {
+        let mut edited = self.edited.clone();
+        edited.sort_by_key(|c| phases.iter().position(|p| p == &c.phase).unwrap_or(usize::MAX));
+        edited
     }
 }
 
@@ -2152,6 +2335,10 @@ pub struct Floor {
     /// use their FloorType until the first phase-specific composition is explicitly created.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub compositions: Vec<FloorComposition>,
+    /// Its outline snapshots by phase ([`OutlineSnapshot`]): the regions the rooms of a phase cut
+    /// it into, at their finished faces. Empty, it is one region in every phase, as it always was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outlines: Vec<OutlineSnapshot>,
     /// The shape another program drew it in ([`ImportedShape`]: a Revit element's own geometry), drawn in 3D in place of its own
     /// while it is the element it was drawn for; once it is edited, it is drawn from its own geometry again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2266,6 +2453,9 @@ pub struct Ceiling {
     /// use their CeilingType until the first phase-specific composition is explicitly created.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub compositions: Vec<CeilingComposition>,
+    /// Its outline snapshots by phase ([`OutlineSnapshot`]), as a floor's. Empty, one region.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outlines: Vec<OutlineSnapshot>,
     /// The shape another program drew it in ([`ImportedShape`]: a Revit element's own geometry), drawn in 3D in place of its own
     /// while it is the element it was drawn for; once it is edited, it is drawn from its own geometry again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2639,6 +2829,109 @@ impl CeilingComposition {
     pub(crate) fn names_mut(&mut self, f: &mut crate::names::Sink) {
         let CeilingComposition { phase: _, layers, bottom_offset: _, grid: _ } = self;
         crate::names::layers(layers, crate::names::Written::Name, f);
+    }
+}
+
+/// One region of an element in one phase: the part of a floor or a ceiling one room (or no
+/// room) holds, cut at the rooms' finished faces, or the stretch of a wall along its line
+/// between two room boundaries. The element stays one element, with one id: a boundary that
+/// moves by phase is a snapshot beside its composition snapshot, never a split element.
+/// `room` is the room whose space the region is, by GUID — its identity across phases and
+/// edits; none, the rest outside every room, which is a region to design like any other, not
+/// a leftover. `layers` is the region's own complete build-up where the designer gave it one
+/// (a bathroom's ceramic over the one slab the wood runs through); none, it uses the
+/// element's composition in that phase — what a region two rooms have just united into holds,
+/// until the designer redoes its finish: the system picks no side and forces no union.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutlineRegion {
+    /// The room this region is the part in, by GUID; none, the rest outside every room.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<Guid>,
+    /// A finish region delimited by a drawn boundary inside the element, with no room
+    /// closed around it — ceramic at the barbecue, grass over the rest of the yard: the
+    /// name the designer gave it, its stable identity across recuts and following a wall.
+    /// None on a room's region and on the rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// A floor's or a ceiling's region: its outline, counter-clockwise, at the finished faces
+    /// of the rooms and the element's own boundary. Empty on a wall's region, whose `span`
+    /// says where it is instead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boundary: Vec<P2>,
+    /// The element's openings that lie wholly in this region, as holes in it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub openings: Vec<Vec<P2>>,
+    /// A wall's region: where along its location line it runs, mm from its start, `[from, to]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<[f64; 2]>,
+    /// The region's own complete build-up, in the element's layer order; none, the element's
+    /// composition in the phase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layers: Option<Vec<Layer>>,
+}
+
+impl OutlineRegion {
+    /// What it covers in plan, mm²: its outline less its openings. A wall's stretch covers
+    /// nothing in plan by itself; its length is [`OutlineRegion::length`].
+    pub fn area(&self) -> f64 {
+        geom::area(&self.boundary).abs() - self.openings.iter().map(|o| geom::area(o).abs()).sum::<f64>()
+    }
+
+    /// A wall region's length along the wall, mm; 0 for a floor's or a ceiling's.
+    pub fn length(&self) -> f64 {
+        self.span.map_or(0.0, |[from, to]| (to - from).max(0.0))
+    }
+}
+
+/// The regions a floor, a ceiling or a wall is cut into from one project phase on, beside its
+/// composition snapshot of that phase: drawing a wall in a later phase across an existing
+/// floor divides it in that phase and writes this; demolishing or deleting the wall unites
+/// the regions again and this follows the boundary. Inherited forward like a composition:
+/// the snapshot in force in a phase is the latest at or before it, and a phase merely looked
+/// at writes nothing.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutlineSnapshot {
+    /// The exact project phase name at which this division takes effect.
+    pub phase: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regions: Vec<OutlineRegion>,
+}
+
+impl OutlineSnapshot {
+    /// The snapshot in force in `phase` among `outlines`: the latest made at or before it,
+    /// none before the first — no snapshot, the element is one region, exactly as before.
+    pub fn at<'a>(outlines: &'a [OutlineSnapshot], phases: &[String], phase: &str) -> Option<&'a OutlineSnapshot> {
+        let at = phases.iter().position(|p| p == phase)?;
+        outlines
+            .iter()
+            .filter_map(|c| phases.iter().position(|p| p == &c.phase).map(|i| (i, c)))
+            .filter(|(i, _)| *i <= at)
+            .max_by_key(|(i, _)| *i)
+            .map(|(_, c)| c)
+    }
+
+    /// Adds or replaces the complete snapshot for one phase in `outlines`, preserving every
+    /// other phase, in phase order.
+    pub fn set(outlines: &mut Vec<OutlineSnapshot>, phases: &[String], snapshot: OutlineSnapshot) -> Result<(), String> {
+        let at = phases.iter().position(|p| p == &snapshot.phase).ok_or_else(|| format!("unknown outline phase `{}`", snapshot.phase))?;
+        if let Some(existing) = outlines.iter_mut().find(|c| c.phase == snapshot.phase) {
+            *existing = snapshot;
+        } else {
+            outlines.push(snapshot);
+        }
+        outlines.sort_by_key(|c| phases.iter().position(|p| p == &c.phase).unwrap_or(at));
+        Ok(())
+    }
+
+    /// The names it holds of library entries, held in a file as they are.
+    pub(crate) fn names_mut(&mut self, f: &mut crate::names::Sink) {
+        for region in &mut self.regions {
+            if let Some(layers) = &mut region.layers {
+                crate::names::layers(layers, crate::names::Written::Name, f);
+            }
+        }
     }
 }
 
@@ -14220,6 +14513,7 @@ impl Model {
             void_cuts: Vec::new(),
             shaft_exclusions: Vec::new(),
             compositions: Vec::new(),
+            outlines: Vec::new(),
         }
     }
 
@@ -14252,6 +14546,7 @@ impl Model {
             void_cuts: Vec::new(),
             shaft_exclusions: Vec::new(),
             compositions: Vec::new(),
+            outlines: Vec::new(),
         }
     }
 
@@ -15363,6 +15658,40 @@ impl Model {
             inside += layer.thickness.max(0.0);
         }
         out
+    }
+
+    /// What each of a wall's layers in `phase` (none: last phase) is there, in the order
+    /// [`Model::wall_layers_at`] gives them: existing, new or demolished
+    /// ([`classify_layers`]). The classification is read in the snapshot's own phase,
+    /// against the build-up standing at the end of the phase before it — the type's,
+    /// where the snapshot is in the first phase, so a snapshot of the wall as drawn is
+    /// existing work throughout. Inherited into a later phase, a layer laid in the
+    /// snapshot's phase stands as existing there, mark and all; a wall with no snapshot
+    /// in force is its type's, existing in every phase, as it is today.
+    pub fn wall_layer_statuses_at(&self, w: &Wall, phase: Option<&str>) -> Vec<LayerStatus> {
+        let layers = self.wall_layers_at(w, phase);
+        let Some(phase) = self.floor_phase(phase) else {
+            return vec![LayerStatus::Existing; layers.len()];
+        };
+        let Some(snapshot) = w.snapshot_at(&self.phases, phase).filter(|c| c.phase == phase) else {
+            return vec![LayerStatus::Existing; layers.len()];
+        };
+        let at = self.phases.iter().position(|p| p == phase).unwrap_or(0);
+        let previous: Cow<[Layer]> = match at.checked_sub(1).and_then(|before| self.phases.get(before)) {
+            Some(before) => self.wall_layers_at(w, Some(before)),
+            None => match self.types.wall.get(&w.type_name) {
+                Some(ty) if !ty.layers.is_empty() => Cow::Borrowed(&ty.layers),
+                Some(ty) => Cow::Owned(vec![Layer {
+                    function: Function::Structure,
+                    material: String::new(),
+                    thickness: ty.thickness,
+                    ..Default::default()
+                }]),
+                None => Cow::Borrowed(&[]),
+            },
+        };
+        debug_assert_eq!(snapshot.layers.len(), layers.len());
+        classify_layers(&layers, &previous)
     }
 
     /// The layers a floor has marked demolished in `phase` (none: last phase): those the
@@ -18584,6 +18913,69 @@ impl Model {
                             "ceiling {id}'s composition for phase `{}` names material `{}`, which the project no longer has",
                             comp.phase, layer.material
                         ));
+                    }
+                }
+            }
+        }
+        // An outline snapshot likewise: a phase the project no longer has, a room that is
+        // gone, a region of no shape, a layer of a material the project no longer has.
+        for (id, e) in self.elements.iter() {
+            let Some(outlines) = crate::room_outline::outlines_of(e).filter(|o| !o.is_empty()) else { continue };
+            let mut seen: BTreeSet<&str> = BTreeSet::new();
+            for snapshot in outlines {
+                if !self.phases.iter().any(|p| p == &snapshot.phase) {
+                    out.push(format!(
+                        "{} {id} has an outline snapshot for phase `{}`, which the project no longer has: it never applies",
+                        e.category(),
+                        snapshot.phase
+                    ));
+                }
+                if !seen.insert(snapshot.phase.as_str()) {
+                    out.push(format!(
+                        "{} {id} has two outline snapshots for phase `{}`: only the later one in the file can apply",
+                        e.category(),
+                        snapshot.phase
+                    ));
+                }
+                for region in &snapshot.regions {
+                    if let Some(room) = region.room
+                        && !matches!(self.elements.get(room), Some(Element::Room(_)))
+                    {
+                        out.push(format!(
+                            "{} {id}'s outline for phase `{}` names a room the project no longer has: the region is the rest until it is cut again",
+                            e.category(),
+                            snapshot.phase
+                        ));
+                    }
+                    let shapeless = match e {
+                        Element::Wall(_) => region.span.is_none_or(|[from, to]| !from.is_finite() || !to.is_finite() || to <= from),
+                        _ => region.boundary.len() < 3 || region.boundary.iter().any(|p| !p.is_finite()),
+                    };
+                    if shapeless {
+                        out.push(format!(
+                            "{} {id}'s outline for phase `{}` has a region of no shape: it covers nothing until it is cut again",
+                            e.category(),
+                            snapshot.phase
+                        ));
+                    }
+                    for layer in region.layers.iter().flatten() {
+                        if !layer.thickness.is_finite() || layer.thickness < 0.0 {
+                            out.push(format!(
+                                "{} {id}'s outline for phase `{}` has a layer of `{}` with invalid thickness {}",
+                                e.category(),
+                                snapshot.phase,
+                                layer.material,
+                                layer.thickness
+                            ));
+                        }
+                        if !layer.material.is_empty() && !self.materials.contains_key(&layer.material) {
+                            out.push(format!(
+                                "{} {id}'s outline for phase `{}` names material `{}`, which the project no longer has",
+                                e.category(),
+                                snapshot.phase,
+                                layer.material
+                            ));
+                        }
                     }
                 }
             }
@@ -23281,6 +23673,7 @@ mod tests {
             imported: None,
             sweeps: Vec::new(),
             compositions: Vec::new(),
+            outlines: Vec::new(),
             reveals: Vec::new(),
         })
     }

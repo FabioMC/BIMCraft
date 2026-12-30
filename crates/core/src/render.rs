@@ -5272,6 +5272,7 @@ fn section_base_cancellable(
             continue;
         }
         let layers = m.wall_layers_at(w, look.phase());
+        let statuses = m.wall_layer_statuses_at(w, look.phase());
         if layers.is_empty() || !look.shows(wall) || d.detail == Detail::Coarse || bands.has(wall) {
             continue;
         }
@@ -5279,7 +5280,7 @@ fn section_base_cancellable(
         // A slanted wall's layers lean across the section with it.
         if w.slant != 0.0 && w.slant.is_finite() {
             let cut = cuts.get(&wall).map_or(&[][..], Vec::as_slice);
-            leaning_layers(&mut d, m, (wall, w), &layers, (v.start, u), cut, look.phase());
+            leaning_layers(&mut d, m, (wall, w), &layers, (v.start, u), cut, &look);
             continue;
         }
         let geometry = walls::layer_geometry_in_phase(m, wall, None, look.phase());
@@ -5335,8 +5336,10 @@ fn section_base_cancellable(
                     if part.len() >= 3 {
                         let room = (s1 - s0) * d.view.scale;
                         cut_layer(&mut d, m, layer, &part, P2(1.0, 0.0), room);
-                        if layer.demolished {
-                            demolished_band(&mut d, &look, &part);
+                        match statuses.get(k) {
+                            Some(crate::model::LayerStatus::Demolished) => demolished_band(&mut d, &look, &part),
+                            Some(crate::model::LayerStatus::New) => new_band(&mut d, &look, &part),
+                            _ => {}
                         }
                         joined.add(wall, &layer.material, &part);
                     }
@@ -5423,7 +5426,7 @@ fn section_base_cancellable(
             return None;
         }
         if bands.has(owner) {
-            bands.draw(&mut d, m, owner, &mut joined);
+            bands.draw(&mut d, m, owner, &mut joined, &look);
             continue;
         }
         // A framed floor's: its members in their material, and its other pieces' layers where they lie.
@@ -5644,6 +5647,80 @@ fn section_base_cancellable(
             // its outline, and `quad` then gave up, so no layer band was drawn at all — a new
             // finish laid in the view's phase never showed in section. Such a ring is banded
             // by height instead: each layer clipped between its levels across the ring.
+            // Cut into regions by the rooms of this phase, with a composition of their
+            // own somewhere: banded stretch by stretch along the section line, each
+            // stretch in the build-up of the region the line is in there (the element's
+            // where it is under a wall or in a region without one of its own), washed
+            // where a layer is new or demolished in this phase.
+            if let Some(e) = m.elements.get(owner)
+                && let Some(regions) = crate::room_outline::regions_at(m, e, look.phase())
+                && regions.iter().any(|region| region.layers.is_some())
+            {
+                let (x_lo, x_hi) = r.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), q| (lo.min(q.0), hi.max(q.0)));
+                let (zlo, zhi) = r.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), q| (lo.min(q.1), hi.max(q.1)));
+                if zhi - zlo > 1e-6 && x_hi - x_lo > 1e-6 {
+                    let mut cuts = vec![x_lo, x_hi];
+                    for region in regions {
+                        for (a, b) in geom::ring_edges(&region.boundary) {
+                            if let Some(p) = geom::line_intersection(v.start, v.end, a, b)
+                                && geom::dist_to_segment(p, a, b) <= TOL
+                            {
+                                let t = (p - v.start).dot(u);
+                                if x_lo + TOL < t && t < x_hi - TOL {
+                                    cuts.push(t);
+                                }
+                            }
+                        }
+                    }
+                    cuts.sort_by(f64::total_cmp);
+                    cuts.dedup_by(|a, b| (*a - *b).abs() <= TOL);
+                    for pair in cuts.windows(2) {
+                        let (x0, x1) = (pair[0], pair[1]);
+                        let at = v.start + u * ((x0 + x1) / 2.0);
+                        let region = crate::room_outline::region_holding(m, e, look.phase(), at);
+                        let (stretch, statuses) = match region {
+                            Some(region) => (
+                                crate::room_outline::region_layers(m, e, region, look.phase()),
+                                crate::room_outline::region_statuses(m, e, region, look.phase()),
+                            ),
+                            None => (layers.clone(), Vec::new()),
+                        };
+                        let sub = geom::clip(&geom::clip(r, |q| q.0 - x0), |q| x1 - q.0);
+                        if sub.len() < 3 {
+                            continue;
+                        }
+                        let bounds = crate::model::Variable::bounds(None, &stretch, zhi - zlo);
+                        for (k, layer) in stretch.iter().enumerate() {
+                            let (Some(&down_top), Some(&down_bottom)) = (bounds.get(k), bounds.get(k + 1)) else { continue };
+                            let (top, bottom) = (zhi - down_top, zhi - down_bottom);
+                            if top - bottom <= 1e-6 {
+                                continue;
+                            }
+                            let part = geom::clip(&geom::clip(&sub, |q| q.1 - bottom), |q| top - q.1);
+                            if part.len() >= 3 {
+                                let room = (top - bottom) * d.view.scale;
+                                cut_layer(&mut d, m, layer, &part, P2(1.0, 0.0), room);
+                                match statuses.get(k) {
+                                    Some(crate::model::LayerStatus::Demolished) => demolished_band(&mut d, &look, &part),
+                                    Some(crate::model::LayerStatus::New) => new_band(&mut d, &look, &part),
+                                    _ => {}
+                                }
+                                joined.add(owner, &layer.material, &part);
+                            }
+                            if k > 0 {
+                                d.part(Part::Pattern);
+                                for (lx0, lx1) in view3d::crossings(&sub, P2(0.0, top), P2(1.0, 0.0)) {
+                                    if lx1 - lx0 > 1e-6 {
+                                        d.line(&[P2(lx0, top), P2(lx1, top)], Pen::PROJECTION, INK, false);
+                                    }
+                                }
+                                d.part(Part::Cut);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             let Some([a0, b0, b1, a1]) = quad(r) else {
                 let (zlo, zhi) = r.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), q| (lo.min(q.1), hi.max(q.1)));
                 if zhi - zlo <= 1e-6 {
@@ -7865,6 +7942,32 @@ fn plan_raw_with_shapes(
                 }
             }
         }
+        // The regions the rooms of this phase cut it into, where it has an outline
+        // snapshot there: each region's boundary at the finished faces, and a region with
+        // a composition of its own in its top layer's surface, washed where that layer is
+        // new or demolished in this phase, as the whole floor's is.
+        if let Some(regions) = crate::room_outline::regions_at(m, e, look.phase()) {
+            for region in regions {
+                if region.boundary.len() < 3 {
+                    continue;
+                }
+                if let Some(layers) = &region.layers
+                    && !look.no_fill(id, false)
+                    && d.detail == Detail::Fine
+                    && let Some(material) = layers.first().and_then(|l| m.materials.get(&l.material))
+                {
+                    material_surface(&mut d, m, material, &region.boundary, FAINT, (f.pattern_origin, f.pattern_angle));
+                }
+                if region.layers.is_some() {
+                    match crate::room_outline::region_statuses(m, e, region, look.phase()).first() {
+                        Some(crate::model::LayerStatus::Demolished) => demolished_band(&mut d, &look, &region.boundary),
+                        Some(crate::model::LayerStatus::New) => new_band(&mut d, &look, &region.boundary),
+                        _ => {}
+                    }
+                }
+                d.line(&region.boundary, BY_CATEGORY_OWN_COLOUR, FAINT, true);
+            }
+        }
         // A shaped one's creases: the edges of each of its planes, as thin as its outline.
         if !f.shape.is_empty() {
             for (loops, _) in m.shape_planes_at(f, look.phase()).unwrap_or_default() {
@@ -8423,7 +8526,7 @@ fn plan_raw_with_shapes(
         if bands.has(id) {
             if d.detail != Detail::Coarse && !look.no_fill(id, true) {
                 d.drawing(Some(id));
-                bands.draw(&mut d, m, id, &mut joined);
+                bands.draw(&mut d, m, id, &mut joined, &look);
             }
             continue;
         }
@@ -8481,6 +8584,7 @@ fn plan_raw_with_shapes(
         let Element::Wall(w) = e else { continue };
         d.drawing(Some(id));
         let layers = m.wall_layers_at(w, look.phase());
+        let statuses = m.wall_layer_statuses_at(w, look.phase());
         if layers.is_empty() || !m.spans(w, range.cut) || !shown(id) || d.detail == Detail::Coarse || look.no_fill(id, true) {
             continue;
         }
@@ -8519,8 +8623,52 @@ fn plan_raw_with_shapes(
             }
             for piece in outside_columns(rings, &columns) {
                 cut_layer(&mut d, m, layer, &piece, along, room);
-                if layer.demolished {
-                    demolished_band(&mut d, &look, &piece);
+                match statuses.get(k) {
+                    Some(crate::model::LayerStatus::Demolished) => demolished_band(&mut d, &look, &piece),
+                    Some(crate::model::LayerStatus::New) => new_band(&mut d, &look, &piece),
+                    _ => {}
+                }
+            }
+        }
+        // The stretches the rooms of this phase cut it into, where a stretch has a
+        // composition of its own: its layers' bands over that stretch, from the exterior
+        // face in, washed where a layer is new or demolished in this phase. The bands are
+        // the stretch's own rectangles; the joins at its ends are the wall's, not
+        // re-mitred per stretch.
+        if let Some(regions) = crate::room_outline::regions_of(m, &w.outlines, look.phase()) {
+            let length = w.start.dist(w.end);
+            if length > TOL {
+                let dir = (w.end - w.start) * (1.0 / length);
+                let (ext, _) = crate::walls::faces_in_phase(m, w, look.phase());
+                for region in regions {
+                    let (Some([from, to]), Some(region_layers)) = (region.span, &region.layers) else { continue };
+                    let statuses = crate::room_outline::region_statuses(m, e, region, look.phase());
+                    let mut inside = 0.0;
+                    for (k, layer) in region_layers.iter().enumerate() {
+                        let (o0, o1) = (ext - inside, ext - inside - layer.thickness.max(0.0));
+                        inside += layer.thickness.max(0.0);
+                        if layer.thickness <= 0.0 || look.hides_layer(layer.function) {
+                            continue;
+                        }
+                        let ring = vec![
+                            w.start + dir * from + dir.perp() * o0,
+                            w.start + dir * to + dir.perp() * o0,
+                            w.start + dir * to + dir.perp() * o1,
+                            w.start + dir * from + dir.perp() * o1,
+                        ];
+                        for piece in outside_columns(vec![ring], &columns) {
+                            let room = layer.thickness * d.view.scale;
+                            cut_layer(&mut d, m, layer, &piece, along, room);
+                            match statuses.get(k) {
+                                Some(crate::model::LayerStatus::Demolished) => demolished_band(&mut d, &look, &piece),
+                                Some(crate::model::LayerStatus::New) => new_band(&mut d, &look, &piece),
+                                _ => {}
+                            }
+                            d.part(Part::Pattern);
+                            d.line(&piece, Pen::PROJECTION, INK, true);
+                            d.part(Part::Cut);
+                        }
+                    }
                 }
             }
         }
@@ -9921,8 +10069,10 @@ fn leaning_layers(
     layers: &[Layer],
     (start, u): (P2, P2),
     cut: &[Vec<P2>],
-    phase: Option<&str>,
+    look: &Look,
 ) {
+    let phase = look.phase();
+    let statuses = m.wall_layer_statuses_at(w, phase);
     let (foot, head) = (m.base_z(w), m.top_z(w));
     if !(head - foot).is_finite() || head - foot <= 1e-6 {
         return;
@@ -10000,6 +10150,11 @@ fn leaning_layers(
                     let part = geom::clip(&geom::clip(r, within_outer), within_inner);
                     if part.len() >= 3 && geom::area(&part).abs() > 1e-6 {
                         cut_layer(d, m, layer, &part, P2(1.0, 0.0), room);
+                        match statuses.get(k) {
+                            Some(crate::model::LayerStatus::Demolished) => demolished_band(d, look, &part),
+                            Some(crate::model::LayerStatus::New) => new_band(d, look, &part),
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -10023,7 +10178,19 @@ fn leaning_layers(
 /// band and outlined in it, as a demolished element's cut is drawn. Only an override
 /// that says something draws it; by category it would look as the layer already does.
 fn demolished_band(d: &mut Drawing, look: &Look, ring: &[P2]) {
-    let Some(style) = look.demolished().map(|o| &o.cut).filter(|s| !s.is_empty()) else { return };
+    status_band(d, look.demolished(), ring);
+}
+
+/// A wall layer new in the view's phase, washed in the new-work override over its band
+/// and outlined in it, as a new element's cut is drawn.
+fn new_band(d: &mut Drawing, look: &Look, ring: &[P2]) {
+    status_band(d, look.new_work(), ring);
+}
+
+/// `ring` washed in `over`'s cut style and outlined in it, where the override says
+/// something; by category it would look as the layer already does.
+pub(super) fn status_band(d: &mut Drawing, over: Option<&crate::graphics::Override>, ring: &[P2]) {
+    let Some(style) = over.map(|o| &o.cut).filter(|s| !s.is_empty()) else { return };
     let color = style.color.map_or(INK, |[r, g, b]| Rgb(r, g, b));
     let pen = style.weight.unwrap_or(Pen::CUT);
     let wash = Rgb(
@@ -10602,6 +10769,31 @@ fn ceiling(
             } else {
                 d.line(ring, pen, color, true);
             }
+        }
+    }
+    // The regions the rooms of this phase cut it into, as a floor's in plan: each
+    // region's boundary, and a region with a composition of its own in its bottom
+    // layer's surface, washed where that layer is new or demolished in this phase.
+    if let Some(regions) = crate::room_outline::regions_of(m, &c.outlines, look.phase()) {
+        let own = Element::Ceiling(c.clone());
+        for region in regions {
+            if region.boundary.len() < 3 {
+                continue;
+            }
+            if let Some(layers) = &region.layers
+                && !no_fill
+                && let Some(material) = layers.last().and_then(|l| m.materials.get(&l.material))
+            {
+                material_surface(d, m, material, &region.boundary, INK, (start, c.pattern_angle));
+            }
+            if region.layers.is_some() {
+                match crate::room_outline::region_statuses(m, &own, region, look.phase()).last() {
+                    Some(crate::model::LayerStatus::Demolished) => demolished_band(d, look, &region.boundary),
+                    Some(crate::model::LayerStatus::New) => new_band(d, look, &region.boundary),
+                    _ => {}
+                }
+            }
+            d.line(&region.boundary, BY_CATEGORY, INK, true);
         }
     }
     // A sloped one's hips, valleys and ridges, and the edges of what is level in it, where it isn't open.

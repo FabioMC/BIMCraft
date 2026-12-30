@@ -312,17 +312,20 @@ fn finishes(m: &Model) -> bool {
 /// for a room whose type asks for one, given the room's boundary at the walls' faces where that differs, taken out where
 /// the type asks for none any more. A project whose room types name no floor and no ceiling pays nothing.
 pub(crate) fn follow(s: &mut Session, before: &Model) -> Result<(), String> {
-    if !finishes(&s.model) && !finishes(before) {
-        return Ok(());
+    if finishes(&s.model) || finishes(before) {
+        let levels = dirty_levels(&s.model, before);
+        follow_levels(s, levels.as_ref())?;
     }
-    let levels = dirty_levels(&s.model, before);
-    follow_levels(s, levels.as_ref())
+    // The regions a phase's rooms cut a floor, a ceiling or a wall into follow the same
+    // boundary, after a room's own floor and ceiling have followed it.
+    crate::room_outline::follow(s, before)
 }
 
 /// [`follow`] of every level, whatever changed: what a file read needs, and what the tests hold `follow` to.
 #[cfg(test)]
 pub(crate) fn follow_all(s: &mut Session) -> Result<(), String> {
-    follow_levels(s, None)
+    follow_levels(s, None)?;
+    crate::room_outline::follow_all(s)
 }
 
 /// The levels whose rooms' boundaries, or whose rooms' floors and ceilings, the change from `before` to `m` may have
@@ -577,6 +580,7 @@ fn made(r: &Room, part: Part, ty: &str, offset: f64, boundary: Vec<P2>, openings
             void_cuts: Vec::new(),
             shaft_exclusions: Vec::new(),
             compositions: Vec::new(),
+            outlines: Vec::new(),
         }),
         Part::Ceiling => Element::Ceiling(Ceiling {
             imported: None,
@@ -595,6 +599,7 @@ fn made(r: &Room, part: Part, ty: &str, offset: f64, boundary: Vec<P2>, openings
             joined_by: Vec::new(),
             void_cuts: Vec::new(),
             compositions: Vec::new(),
+            outlines: Vec::new(),
         }),
     }
 }

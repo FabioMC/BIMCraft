@@ -75,6 +75,10 @@ const CONNECTOR: u64 = 55;
 const CONNECTOR_DEFINES: u64 = 56;
 /// A sub-division's curbs, a product of their own.
 const KERB: u64 = 111;
+/// A room region of a floor, a ceiling or a wall, its aggregation to the element, and its material.
+const REGION_PART: u64 = 125;
+const REGION_PARTS: u64 = 126;
+const REGION_MATERIALS: u64 = 127;
 const TYPE_MATERIALS: u64 = 57;
 const USAGE_MATERIALS: u64 = 58;
 const CLASSIFIES: u64 = 59;
@@ -4091,6 +4095,83 @@ pub(crate) fn export_with(m: &Model, reference_rooms: bool, at: Origin, schema: 
         };
         let usage = w.add(format!("IFCMATERIALLAYERSETUSAGE(#{set},.AXIS2.,.NEGATIVE.,{offset},$)"));
         w.add(format!("IFCRELASSOCIATESMATERIAL({},$,$,$,({}),#{usage})", w.guid(MATERIALS, k as u64), refs(&ents)));
+    }
+    // The regions the rooms of the last phase cut a floor, a ceiling or a wall into, each
+    // a part of its element with the layer set it stands with there: the element is one
+    // product, its regions are its parts, aggregated to it.
+    for (id, e) in &m.elements {
+        let Some(regions) = crate::room_outline::regions_at(m, e, None).filter(|r| !r.is_empty()) else { continue };
+        let (host, level) = match e {
+            Element::Floor(f) => (hosts.get(id).map(|h| h.0), f.level),
+            Element::Ceiling(c) => (hosts.get(id).map(|h| h.0), c.level),
+            Element::Wall(w) => (placed.get(id).map(|p| p.0), w.level),
+            _ => continue,
+        };
+        let (Some(host), Some(&(_, storey))) = (host, storeys.get(&level)) else { continue };
+        let mut parts = Vec::new();
+        for (i, region) in regions.iter().enumerate() {
+            let layers = crate::room_outline::region_layers(m, e, region, None);
+            let depth: f64 = layers.iter().map(|l| l.thickness.max(0.0)).sum();
+            let (profile, bottom, rise, axis, offset) = match e {
+                Element::Floor(f) => {
+                    let top = m.floor_snapshot_at(f, None).and_then(|c| c.top_offset).unwrap_or(f.offset);
+                    (w.profile(&region.boundary, &region.openings), top - depth, depth, ".AXIS3.", real(top))
+                }
+                Element::Ceiling(c) => (
+                    w.profile(&region.boundary, &region.openings),
+                    m.ceiling_bottom_offset_at(c, None),
+                    depth,
+                    ".AXIS3.",
+                    real(m.ceiling_bottom_offset_at(c, None) + depth),
+                ),
+                Element::Wall(wall) => {
+                    let Some([from, to]) = region.span else { continue };
+                    let length = wall.start.dist(wall.end);
+                    if length <= 0.0 {
+                        continue;
+                    }
+                    let dir = (wall.end - wall.start) * (1.0 / length);
+                    let (ext, int) = walls::faces(m, wall);
+                    let ring = vec![
+                        wall.start + dir * from + dir.perp() * ext,
+                        wall.start + dir * to + dir.perp() * ext,
+                        wall.start + dir * to + dir.perp() * int,
+                        wall.start + dir * from + dir.perp() * int,
+                    ];
+                    let base = m.own_base(wall) - m.elevation(wall.level);
+                    (w.profile(&ring, &[]), base, m.own_top(wall) - m.own_base(wall), ".AXIS2.", real(ext))
+                }
+                _ => continue,
+            };
+            if rise <= 0.0 {
+                continue;
+            }
+            let at = w.place(Some(storey), (0.0, 0.0, 0.0), None);
+            let shape = w.body(profile, bottom, rise, &[]);
+            let room_name = region
+                .room
+                .and_then(|g| m.elements.id(g))
+                .and_then(|room| match m.elements.get(room) {
+                    Some(Element::Room(r)) => Some(r.name.clone()),
+                    _ => None,
+                })
+                .or_else(|| region.name.clone())
+                .unwrap_or_else(|| "Rest".to_string());
+            let part = w.add(format!(
+                "IFCBUILDINGELEMENTPART({},$,$,$,{},#{at},#{shape},'{id}',.USERDEFINED.)",
+                w.guid(REGION_PART, w.part(*id, i)),
+                s(&format!("Room region: {room_name}"))
+            ));
+            parts.push(part);
+            if !layers.is_empty() {
+                let set = layer_set(&mut w, &format!("{} region {}", e.category(), i + 1), &layers);
+                let usage = w.add(format!("IFCMATERIALLAYERSETUSAGE(#{set},{axis},.NEGATIVE.,{offset},$)"));
+                w.add(format!("IFCRELASSOCIATESMATERIAL({},$,$,$,(#{part}),#{usage})", w.guid(REGION_MATERIALS, w.part(*id, i))));
+            }
+        }
+        if !parts.is_empty() {
+            w.add(format!("IFCRELAGGREGATES({},$,$,$,#{host},({}))", w.guid(REGION_PARTS, *id), refs(&parts)));
+        }
     }
     // A system is an IfcSystem its runs are assigned to; its GlobalIds follow its name, so they stay when another is added.
     for (name, members) in &systems {

@@ -32,11 +32,11 @@ use crate::model::{
     DEFAULT_HEIGHT, DetailView, DimKind, Dimension, Dimension3D, DraftingView, Element, End, Extrusion, Face, Facing, Flips, Floor,
     FloorComposition, FloorType, FramingMember, FramingRule, FramingSystem, Grid, Guid, HostRef, Hosted, Id, Key, Landing, Layer,
     LeaderKind, Level, Line, Location, MAX_COORD, MAX_JOINS, MAX_POINTS, MAX_SLOPE, MAX_TEXT, Mass, MemberComposition, MemberSection,
-    MemberSide, Model, Note, Oblique, Opening, OpeningType, Orient, PARAMETER_CATEGORIES, ParameterKind, Pattern, PatternLayer,
-    Perspective, PlanView, PliesAxis, PointCloud, ProjectParameter, PropertyLine, RailRole, Railing, RailingMiddle, RailingType, Ramp,
-    Rebar, Ref3, Reference, Roof, RoofType, Room, RoomArea, RoomSeparator, STAIR_WIDTH, Schedule, Scope, Section, SectionBox, Shaft, Sheet,
-    Side, Spot, Stair, SystemKind, TOL, Tag, TagOrientation, TitleAlign, Toposolid, Unbound, View3D, Viewport, Wall, WallArea,
-    WallComposition, WallType, heading,
+    MemberSide, Model, Note, Oblique, Opening, OpeningType, Orient, OutlineRegion, OutlineSnapshot, PARAMETER_CATEGORIES, ParameterKind,
+    Pattern, PatternLayer, Perspective, PlanView, PliesAxis, PointCloud, ProjectParameter, PropertyLine, RailRole, Railing, RailingMiddle,
+    RailingType, Ramp, Rebar, Ref3, Reference, Roof, RoofType, Room, RoomArea, RoomSeparator, STAIR_WIDTH, Schedule, Scope, Section,
+    SectionBox, Shaft, Sheet, Side, Spot, Stair, SystemKind, TOL, Tag, TagOrientation, TitleAlign, Toposolid, Unbound, View3D, Viewport,
+    Wall, WallArea, WallComposition, WallType, heading,
 };
 use crate::paint;
 use crate::phasing;
@@ -766,7 +766,7 @@ pub static ALL: &[Command] = &[
         "wall_composition",
         ui_msg!("Wall Composition"),
         &[],
-        "{id, phase?, layers?} reads or changes the complete layer build-up of an existing wall instance in one phase, without replacing the Wall element. `phase` defaults to the session's current phase, or the project's last phase. `layers` is the complete exterior-to-interior list [{function?, material, thickness, framed?, demolished?}], not a partial patch; omit it to read the effective composition. Earlier phase snapshots are preserved. Thicknesses are mm. The finishes may come and go and a structure layer may be thickened or change material, as a retrofit does; a snapshot that drops, adds or demolishes a structure layer is refused — demolishing the structure demolishes the wall whole. A curtain wall has no layer composition and is refused. A layer with `demolished: true` stays in that phase's build-up at its real thickness, drawn with the demolished override; the next phase's composition simply no longer carries it. Adding a finish needs no demolition mark and no intermediate phase. The wall as drawn is the reference: the structure stands where it stands and the finishes accommodate themselves around it, a finish added outside growing outward and one added inside growing inward, so the wall is never displaced by its new finish; a thickened structure grows about its core's centre, or from the core face the wall was drawn on. Returns the same wall id, phase and resulting layers",
+        "{id, phase?, layers?} reads or changes the complete layer build-up of an existing wall instance in one phase, without replacing the Wall element. `phase` defaults to the session's current phase, or the project's last phase. `layers` is the complete exterior-to-interior list [{function?, material, thickness, framed?, demolished?, new?}], not a partial patch; omit it to read the effective composition. Earlier phase snapshots are preserved. Thicknesses are mm. The finishes may come and go and a structure layer may be thickened or change material, as a retrofit does; a snapshot that drops, adds or demolishes a structure layer is refused — demolishing the structure demolishes the wall whole, and the structure is never marked new. A curtain wall has no layer composition and is refused. A layer with `demolished: true` stays in that phase's build-up at its real thickness, drawn with the demolished override; the next phase's composition simply no longer carries it. A layer laid in a phase where none like it stood before is new work there, drawn with the new-work override, and existing work after; `new: true` marks one new where the build-up cannot tell, as a finish replaced by one like it. Adding a finish needs no demolition mark and no intermediate phase. The wall as drawn is the reference: the structure stands where it stands and the finishes accommodate themselves around it, a finish added outside growing outward and one added inside growing inward, so the wall is never displaced by its new finish; a thickened structure grows about its core's centre, or from the core face the wall was drawn on. Returns the same wall id, phase and resulting layers",
         wall_composition,
     )
     .menu("Architecture > Wall"),
@@ -884,6 +884,14 @@ pub static ALL: &[Command] = &[
         ceiling_composition,
     )
     .menu("Architecture > Ceiling"),
+    edit(
+        "room_outline",
+        ui_msg!("Room Outline"),
+        &[],
+        "{id, phase?, regions?, clear?, room?, region?, drawn?, layers?} the regions a floor, a ceiling or a wall is cut into by the rooms of one phase,          beside its composition snapshot: the element stays one element, and a boundary that moves by phase is this snapshot, never a split          element. Drawing a wall in a later phase across an existing floor, ceiling or wall divides it there by itself, and demolishing,          deleting or moving the wall follows the boundary; this command is the editing and reading path. `phase` defaults to the session's          current phase, or the project's last. Omit the rest to read: the regions in force there (inherited forward from the latest snapshot          at or before it), each its room (null, the rest outside every room, a region to design like any other), its boundary at the rooms'          finished faces or, on a wall, its span along the wall, its own layers or null where it uses the element's composition, and the          effective layers. `regions: true` cuts it again by the rooms standing in that phase, keeping each region's own composition by its          room; two regions united into one keep none, for the designer to redo the finish — the system picks no side. `regions: [{room?,          boundary?, openings?, span?, layers?}]` sets the division as given. `clear: true` removes that phase's snapshot. A finish region needs no room closed around it: a room separator standing in the phase cuts a floor or ceiling the same way,          and `drawn: {name, boundary}` delimits one by a ring drawn inside the one slab — ceramic at the barbecue, grass over the rest of          the yard — its name its stable identity, the boundary stored in the snapshot so a wall drawn, deleted or moved afterwards recuts          around it; `drawn: {name, clear: true}` lets it go, and the ground it held is the room's or the rest's again. `room` (a room id,          or null for the rest) or `region` (a drawn region's name) with `layers` (the complete list, as `floor_composition` takes it, or null to use the element's composition          again) gives that region its own build-up in that phase, cutting the element first where it has no snapshot there. A shaped or          sloped floor, a sloped ceiling, a curved or curtain wall, and an opening or shaft crossing the frontier are refused, naming why;          drawing a wall across one of those simply does not activate it. Returns the same id, phase and regions",
+        room_outline,
+    )
+    .menu("Architecture > Room"),
     edit(
         "ceiling",
         ui_msg!("Ceiling"),
@@ -20100,6 +20108,7 @@ fn wall(s: &mut Session, p: &Value) -> R {
                 imported: None,
                 sweeps: Vec::new(),
                 compositions: Vec::new(),
+                outlines: Vec::new(),
                 reveals: Vec::new(),
             }))),
             _ => None,
@@ -20673,6 +20682,7 @@ fn floor(s: &mut Session, p: &Value) -> R {
         void_cuts: Vec::new(),
         shaft_exclusions: Vec::new(),
         compositions: Vec::new(),
+        outlines: Vec::new(),
     }));
     let mut reply = json!({"id": id, "area_m2": area});
     if let Some(face) = outline {
@@ -20723,7 +20733,9 @@ fn wall_composition(s: &mut Session, p: &Value) -> R {
             }
         }
         // Applying what already stands there writes no snapshot: a wall that inherits its
-        // type keeps inheriting it, and an unchanged snapshot stays the one it was.
+        // type keeps inheriting it, and an unchanged snapshot stays the one it was. A
+        // `new` mark alone is a change, as a demolished mark is: marking the brick new
+        // and applying writes the snapshot the mark lives in.
         let same_layer = |a: &Layer, b: &Layer| {
             a.function == b.function
                 && a.material == b.material
@@ -20731,6 +20743,7 @@ fn wall_composition(s: &mut Session, p: &Value) -> R {
                 && a.variable == b.variable
                 && a.framed == b.framed
                 && a.demolished == b.demolished
+                && a.new == b.new
         };
         let seeded = current.seeded_layers(&s.model.phases, &phase, &wall_type);
         let unchanged = layers.len() == seeded.len() && layers.iter().zip(&seeded).all(|(a, b)| same_layer(a, b));
@@ -20851,6 +20864,7 @@ fn floor_composition(s: &mut Session, p: &Value) -> R {
                 && a.variable == b.variable
                 && a.framed == b.framed
                 && a.demolished == b.demolished
+                && a.new == b.new
         };
         let seeded = {
             let floor_type =
@@ -21198,6 +21212,370 @@ fn ceiling_composition_reply(s: &Session, id: Id, phase: &str) -> R {
         "history": ceiling.compositions}))
 }
 
+/// `room_outline`: the regions a floor, a ceiling or a wall is cut into by the rooms of
+/// one phase ([`crate::room_outline`]). Reading answers the division in force there;
+/// `regions: true` cuts it again, a list sets it as given, `clear` removes that phase's
+/// snapshot, and `room` with `layers` gives one region its own build-up. Drawing a wall
+/// is the principal path; this is the editing and testing one.
+fn room_outline(s: &mut Session, p: &Value) -> R {
+    let c = "room_outline";
+    only(c, p, &["id", "phase", "regions", "clear", "room", "region", "drawn", "layers"])?;
+    let id_value = p.get("id").ok_or_else(|| bad(c, "`id` is required"))?;
+    let id = element_id(c, &s.model, id_value)?;
+    let e = s.model.elements.get(id).ok_or_else(|| bad(c, format!("no element {id}")))?;
+    if crate::room_outline::outlines_of(e).is_none() {
+        return Err(bad(c, format!("element {id} is a {}, not a floor, a ceiling or a wall", e.category())));
+    }
+    let phase = name_opt(c, p, "phase")?
+        .or_else(|| s.phase.clone())
+        .unwrap_or_else(|| s.model.phases.last().cloned().unwrap_or_else(|| "New Construction".into()));
+    if !s.model.phases.iter().any(|n| n == &phase) {
+        return Err(bad(c, format!("unknown phase `{phase}`; project phases: {}", s.model.phases.join(", "))));
+    }
+    let clear = match p.get("clear") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        Some(_) => return Err(bad(c, "`clear` is true or false")),
+    };
+    let writing = clear
+        || p.get("regions").is_some()
+        || p.get("layers").is_some()
+        || p.get("room").is_some()
+        || p.get("region").is_some()
+        || p.get("drawn").is_some();
+    if writing && let Some(why) = crate::room_outline::refusal(&s.model, e) {
+        return Err(bad(c, why));
+    }
+    if clear {
+        if p.get("regions").is_some()
+            || p.get("layers").is_some()
+            || p.get("room").is_some()
+            || p.get("region").is_some()
+            || p.get("drawn").is_some()
+        {
+            return Err(bad(c, "`clear` removes the phase's snapshot; give it alone"));
+        }
+        let held = crate::room_outline::outlines_of(e).is_some_and(|o| o.iter().any(|x| x.phase == phase));
+        if !held {
+            let inherited = crate::room_outline::outline_at(&s.model, e, Some(&phase)).map(|x| x.phase.clone());
+            return Err(bad(
+                c,
+                match inherited {
+                    Some(from) => format!(
+                        "no outline snapshot in `{phase}` to clear; the division there is inherited from `{from}`, clear that phase"
+                    ),
+                    None => format!("no outline snapshot in `{phase}` to clear; {id} is one region there"),
+                },
+            ));
+        }
+        let m = s.model_mut();
+        if let Some(outlines) = m.elements.get_mut(id).and_then(|e| match e {
+            Element::Floor(f) => Some(&mut f.outlines),
+            Element::Ceiling(x) => Some(&mut x.outlines),
+            Element::Wall(w) => Some(&mut w.outlines),
+            _ => None,
+        }) {
+            outlines.retain(|x| x.phase != phase);
+        }
+        return room_outline_reply(s, id, &phase);
+    }
+    // The division this command writes, where it writes one.
+    let mut regions: Option<Vec<OutlineRegion>> = None;
+    match p.get("regions") {
+        None => {}
+        Some(Value::Bool(true)) => {
+            let cut = crate::room_outline::compute(&s.model, id, &phase).map_err(|why| bad(c, why))?;
+            if cut.is_empty() {
+                return Err(bad(c, format!("{id} has no region in `{phase}`: nothing of it lies in a room or outside one")));
+            }
+            let old: Vec<OutlineRegion> =
+                crate::room_outline::outline_at(&s.model, e, Some(&phase)).map_or_else(Vec::new, |x| x.regions.clone());
+            regions = Some(crate::room_outline::preserve(&old, cut));
+        }
+        Some(Value::Array(given)) => {
+            regions = Some(read_outline_regions(c, &s.model, id, given)?);
+        }
+        Some(_) => return Err(bad(c, "`regions` is true to cut by the rooms of the phase, or the list of regions to set")),
+    }
+    if let Some(drawn) = p.get("drawn") {
+        // A finish region delimited by a drawn boundary inside the one floor or ceiling,
+        // with no room closed around it: ceramic at the barbecue, grass over the rest of
+        // the yard. Its name is its identity; the boundary is stored in the snapshot, so
+        // a wall drawn, deleted or moved afterwards recuts around it, never through it.
+        if p.get("regions").is_some() || p.get("room").is_some() || p.get("region").is_some() {
+            return Err(bad(c, "`drawn` delimits one named finish region; give it without `regions`, `room` or `region`"));
+        }
+        let object = drawn.as_object().ok_or_else(|| bad(c, "`drawn` is {name, boundary} or {name, clear: true}"))?;
+        for key in object.keys() {
+            if !["name", "boundary", "clear"].contains(&key.as_str()) {
+                return Err(bad(c, format!("`drawn` has no `{key}`; it is name, boundary and clear")));
+            }
+        }
+        let name = object
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty() && n.chars().count() <= crate::model::MAX_TEXT)
+            .ok_or_else(|| bad(c, "`drawn.name` is the finish region's name, as \"Barbecue\""))?
+            .to_string();
+        let letting_go = matches!(object.get("clear"), Some(Value::Bool(true)));
+        if letting_go && (object.get("boundary").is_some() || p.get("layers").is_some()) {
+            return Err(bad(c, "`drawn.clear` lets the named region go; give it without `boundary` or `layers`"));
+        }
+        let boundary: Option<Vec<crate::geom::P2>> = if letting_go {
+            None
+        } else {
+            let boundary: Vec<crate::geom::P2> = serde_json::from_value(object.get("boundary").cloned().unwrap_or(Value::Null))
+                .map_err(|_| bad(c, "`drawn.boundary` is the drawn ring [[x, y], …] inside the element"))?;
+            if boundary.len() < 3
+                || boundary.len() > MAX_POINTS
+                || boundary.iter().any(|q| !q.is_finite() || q.0.abs() > MAX_COORD || q.1.abs() > MAX_COORD)
+            {
+                return Err(bad(c, "`drawn.boundary` is a ring of at least three finite points"));
+            }
+            Some(boundary)
+        };
+        let cut = crate::room_outline::compute_drawn(&s.model, id, &phase, &name, boundary).map_err(|why| bad(c, why))?;
+        if !letting_go && !cut.iter().any(|r| r.name.as_deref() == Some(name.as_str())) {
+            return Err(bad(
+                c,
+                format!("the boundary drawn for \"{name}\" holds no part of {id} in `{phase}`; draw it inside the element"),
+            ));
+        }
+        if letting_go
+            && !crate::room_outline::outline_at(&s.model, e, Some(&phase))
+                .is_some_and(|x| x.regions.iter().any(|r| r.name.as_deref() == Some(name.as_str())))
+        {
+            return Err(bad(c, format!("{id} has no drawn finish region \"{name}\" in `{phase}` to let go")));
+        }
+        let old: Vec<OutlineRegion> =
+            crate::room_outline::outline_at(&s.model, e, Some(&phase)).map_or_else(Vec::new, |x| x.regions.clone());
+        let mut division = crate::room_outline::preserve(&old, cut);
+        if let Some(value) = p.get("layers") {
+            let layers: Option<Vec<Layer>> = match value {
+                Value::Null => None,
+                value => Some(read_region_layers(c, &s.model, id, value)?),
+            };
+            for region in &mut division {
+                if region.name.as_deref() == Some(name.as_str()) {
+                    region.layers = layers.clone();
+                }
+            }
+        }
+        regions = Some(division);
+    } else if p.get("room").is_some() || p.get("region").is_some() || p.get("layers").is_some() {
+        if p.get("layers").is_none() {
+            return Err(bad(c, "`room` or `region` says which region `layers` gives its own build-up; give `layers` with it"));
+        }
+        if p.get("room").is_some() && p.get("region").is_some() {
+            return Err(bad(c, "`room` names a room's region and `region` a drawn finish region; give one"));
+        }
+        // The region's own build-up, or null to use the element's composition again.
+        let layers: Option<Vec<Layer>> = match p.get("layers") {
+            Some(Value::Null) => None,
+            Some(value) => Some(read_region_layers(c, &s.model, id, value)?),
+            None => None,
+        };
+        let drawn_name: Option<String> = match p.get("region") {
+            None => None,
+            Some(Value::String(word)) if !word.trim().is_empty() => Some(word.trim().to_string()),
+            Some(_) => return Err(bad(c, "`region` is a drawn finish region's name, as \"Barbecue\"")),
+        };
+        let room: Option<Guid> = match p.get("room") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(word)) if word == "rest" => None,
+            Some(value) => {
+                let room_id = element_id(c, &s.model, value)?;
+                match s.model.elements.get(room_id) {
+                    Some(Element::Room(_)) => s.model.elements.guid(room_id),
+                    Some(other) => return Err(bad(c, format!("element {room_id} is a {}, not a room", other.category()))),
+                    None => return Err(bad(c, format!("no room {room_id}"))),
+                }
+            }
+        };
+        let mut division = match regions.take() {
+            Some(division) => division,
+            None => match crate::room_outline::outline_at(&s.model, e, Some(&phase)) {
+                Some(snapshot) => snapshot.regions.clone(),
+                None => crate::room_outline::compute(&s.model, id, &phase).map_err(|why| bad(c, why))?,
+            },
+        };
+        let mut matched = false;
+        for region in &mut division {
+            let hit = match &drawn_name {
+                Some(name) => region.name.as_deref() == Some(name.as_str()),
+                // The rest is the unnamed ground outside every room; a drawn finish
+                // region keeps its own composition when the rest is given one.
+                None => region.room == room && region.name.is_none(),
+            };
+            if hit {
+                region.layers = layers.clone();
+                matched = true;
+            }
+        }
+        if !matched {
+            return Err(bad(
+                c,
+                match (&drawn_name, room) {
+                    (Some(name), _) => {
+                        format!("{id} has no drawn finish region \"{name}\" in `{phase}`; read `room_outline` for its regions")
+                    }
+                    (None, Some(_)) => format!("{id} has no region in that room in `{phase}`; read `room_outline` for its regions"),
+                    (None, None) => {
+                        format!("{id} has no rest region outside every room in `{phase}`; read `room_outline` for its regions")
+                    }
+                },
+            ));
+        }
+        regions = Some(division);
+    }
+    if let Some(regions) = regions {
+        let phases = s.model.phases.clone();
+        let m = s.model_mut();
+        let outlines = match m.elements.get_mut(id) {
+            Some(Element::Floor(f)) => &mut f.outlines,
+            Some(Element::Ceiling(x)) => &mut x.outlines,
+            Some(Element::Wall(w)) => &mut w.outlines,
+            _ => return Err(bad(c, format!("no floor, ceiling or wall {id}"))),
+        };
+        OutlineSnapshot::set(outlines, &phases, OutlineSnapshot { phase: phase.clone(), regions }).map_err(|why| bad(c, why))?;
+    }
+    room_outline_reply(s, id, &phase)
+}
+
+/// The layers a region is given: the complete list, as `floor_composition` takes it, held
+/// to a wall's structure rules where the element is a wall.
+fn read_region_layers(c: &str, m: &Model, id: Id, value: &Value) -> Result<Vec<Layer>, String> {
+    let layers: Vec<Layer> =
+        serde_json::from_value(value.clone()).map_err(|e| bad(c, format!("`layers` must be a list of layer objects: {e}")))?;
+    if layers.len() > crate::model::MAX_LAYERS {
+        return Err(bad(c, format!("a region composition holds at most {} layers", crate::model::MAX_LAYERS)));
+    }
+    for (i, layer) in layers.iter().enumerate() {
+        if !layer.thickness.is_finite() || layer.thickness < 0.0 {
+            return Err(bad(c, format!("layer {} has an invalid thickness; use a finite non-negative value in mm", i + 1)));
+        }
+    }
+    if let Some(Element::Wall(w)) = m.elements.get(id)
+        && let Some(ty) = m.types.wall.get(&w.type_name)
+        && let Some(why) = w.composition_refusal(ty, &crate::model::WallComposition::new(String::new(), layers.clone()))
+    {
+        return Err(bad(c, why));
+    }
+    Ok(layers)
+}
+
+/// A division given as a list: each region its room (an id, or null for the rest), its
+/// boundary and openings or its span, and its own layers or null.
+fn read_outline_regions(c: &str, m: &Model, id: Id, given: &[Value]) -> Result<Vec<OutlineRegion>, String> {
+    if given.is_empty() || given.len() > 512 {
+        return Err(bad(c, "`regions` is the list of regions, at least one and at most 512"));
+    }
+    let wall = matches!(m.elements.get(id), Some(Element::Wall(_)));
+    let mut regions = Vec::new();
+    for (i, value) in given.iter().enumerate() {
+        let object = value.as_object().ok_or_else(|| bad(c, format!("region {} is an object", i + 1)))?;
+        for key in object.keys() {
+            if !["room", "name", "boundary", "openings", "span", "layers"].contains(&key.as_str()) {
+                return Err(bad(
+                    c,
+                    format!("region {} has no `{key}`; a region is room, name, boundary, openings, span and layers", i + 1),
+                ));
+            }
+        }
+        let room: Option<Guid> = match object.get("room") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let room_id = element_id(c, m, v)?;
+                match m.elements.get(room_id) {
+                    Some(Element::Room(_)) => m.elements.guid(room_id),
+                    _ => return Err(bad(c, format!("region {}: {room_id} is not a room", i + 1))),
+                }
+            }
+        };
+        let name: Option<String> = match object.get("name") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(word)) if !word.trim().is_empty() && word.chars().count() <= crate::model::MAX_TEXT => {
+                Some(word.trim().to_string())
+            }
+            Some(_) => return Err(bad(c, format!("region {}: `name` is a drawn finish region's name", i + 1))),
+        };
+        let layers = match object.get("layers") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(read_region_layers(c, m, id, v)?),
+        };
+        if wall {
+            let span: [f64; 2] = serde_json::from_value(object.get("span").cloned().unwrap_or(Value::Null))
+                .map_err(|_| bad(c, format!("region {} of a wall is its `span`: [from, to] mm along the wall", i + 1)))?;
+            if !span.iter().all(|x| x.is_finite() && x.abs() <= MAX_COORD) || span[1] <= span[0] {
+                return Err(bad(c, format!("region {}: `span` runs from the lower mm to the higher", i + 1)));
+            }
+            regions.push(OutlineRegion { room, name, boundary: Vec::new(), openings: Vec::new(), span: Some(span), layers });
+        } else {
+            let boundary: Vec<crate::geom::P2> = serde_json::from_value(object.get("boundary").cloned().unwrap_or(Value::Null))
+                .map_err(|_| bad(c, format!("region {} is its `boundary`: [[x, y], …] at the finished faces", i + 1)))?;
+            if boundary.len() < 3
+                || boundary.len() > MAX_POINTS
+                || boundary.iter().any(|p| !p.is_finite() || p.0.abs() > MAX_COORD || p.1.abs() > MAX_COORD)
+            {
+                return Err(bad(c, format!("region {}: `boundary` is a ring of at least three finite points", i + 1)));
+            }
+            let openings: Vec<Vec<crate::geom::P2>> = match object.get("openings") {
+                None => Vec::new(),
+                Some(v) => {
+                    serde_json::from_value(v.clone()).map_err(|_| bad(c, format!("region {}: `openings` is a list of rings", i + 1)))?
+                }
+            };
+            regions.push(OutlineRegion { room, name, boundary, openings, span: None, layers });
+        }
+    }
+    Ok(regions)
+}
+
+/// What `room_outline` answers: the division in force in `phase`, each region with the
+/// layers it stands with there, and the history.
+fn room_outline_reply(s: &Session, id: Id, phase: &str) -> R {
+    let c = "room_outline";
+    let m = &s.model;
+    let e = m.elements.get(id).ok_or_else(|| bad(c, format!("no element {id}")))?;
+    let snapshot = crate::room_outline::outline_at(m, e, Some(phase));
+    let regions: Vec<Value> = snapshot
+        .map(|snapshot| {
+            snapshot
+                .regions
+                .iter()
+                .map(|region| {
+                    let room = region.room.and_then(|g| m.elements.id(g));
+                    let name = room.and_then(|room| match m.elements.get(room) {
+                        Some(Element::Room(r)) => Some(r.name.clone()),
+                        _ => None,
+                    });
+                    json!({
+                        "room": room,
+                        "room_name": name,
+                        "name": region.name,
+                        "boundary": region.boundary,
+                        "openings": region.openings,
+                        "span": region.span,
+                        "area_m2": (region.area() / 1e4).round() / 100.0,
+                        "length": region.length(),
+                        "layers": region.layers,
+                        "effective_layers": crate::room_outline::region_layers(m, e, region, Some(phase)),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(json!({
+        "id": id,
+        "phase": phase,
+        "category": e.category(),
+        "snapshot_phase": snapshot.map(|x| x.phase.clone()),
+        "regions": regions,
+        "history": crate::room_outline::outlines_of(e).cloned().unwrap_or_default(),
+    }))
+}
+
 fn ceiling(s: &mut Session, p: &Value) -> R {
     let c = "ceiling";
     let m = &s.model;
@@ -21243,6 +21621,7 @@ fn ceiling(s: &mut Session, p: &Value) -> R {
         joined_by: Vec::new(),
         void_cuts: Vec::new(),
         compositions: Vec::new(),
+        outlines: Vec::new(),
     };
     new.slopes = match p.get("slopes") {
         v if absent(v) => ceiling_slopes(&new, &sketch, &new.boundary),
@@ -29438,6 +29817,7 @@ fn dormer(s: &mut Session, p: &Value) -> R {
             imported: None,
             sweeps: Vec::new(),
             compositions: Vec::new(),
+            outlines: Vec::new(),
             reveals: Vec::new(),
         })
     };
