@@ -1537,7 +1537,18 @@ impl BimApp {
                     if let Some(i) = ed.selected_nested() {
                         visibility_panel(ui, ed, super::visibility::Target::Nested(i));
                     }
-                    // A fill's rings sketched again (an annotation's may be dragged by their grips too).
+                    // Symbolic lines selected: sketched again, together. Not while the line tool draws, whose shapes need the room.
+                    if !ed.drawing_lines() && !ed.selected_linework().is_empty() {
+                        let mut edit = false;
+                        ribbon::panel(ui, msg!("Mode"), |ui| {
+                            let tip = msg!("Edit Lines: sketch them again, with every shape, their handles and Trim/Extend");
+                            edit = big_button(ui, Icon::Line, msg!("Edit Lines"), false, tip).clicked();
+                        });
+                        if edit && let Err(e) = ed.edit_linework() {
+                            self.status = Status { text: e, error: true, folders: Vec::new() };
+                        }
+                    }
+                    // A fill's rings sketched again.
                     let fill = |i: &usize| ed.symbols.get(*i).is_some_and(|y| y.part == super::Part::Fill);
                     if let Some(i) = ed.selected_symbol().filter(fill) {
                         let mut edit = false;
@@ -2649,6 +2660,10 @@ impl BimApp {
                 msg!("Click a face to paint it with the material in the Options Bar; the 3D view orbits as ever.")
             });
         }
+        // The line tool: what its shape takes next.
+        if let (None, Some(text)) = (ed.adaptive.as_ref(), ed.line_prompt()) {
+            return Some(text);
+        }
         // A Modify tool in hand, in a plan, an elevation or {3D}: its own prompt.
         if let (None, Some(m)) = (ed.adaptive.as_ref(), ed.views.modify.as_ref()) {
             return Some(super::modify::prompt(&m.tool, &ed.views.modify_options, false));
@@ -3125,6 +3140,9 @@ impl BimApp {
         // Sketch mode: Escape lets the shape's points go, then its tool; Delete takes the lines picked away; Ctrl+Z takes back
         // the sketch's own last change. The document's history waits for Finish.
         if let Some(s) = ed.sketch.as_mut() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+                s.finish_curve();
+            }
             if s.pasting.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 // A paste following the pointer given up first.
                 s.pasting = None;
@@ -4147,6 +4165,12 @@ impl BimApp {
         // The picture: what is selected and under the pointer tinted, the work plane and a datum selected laid over it.
         let tints = ed.scene3d.as_ref().map(|s| s.tints(&ed.lit_3d())).unwrap_or_default();
         let plane_marks = ed.marks_3d(&cam);
+        let look3 = bimcraft_core::graphics::Look::of_3d(&model);
+        let boxed = look3.section_box();
+        let may_swap = !response.clicked() && !ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
+        ed.orbit.refine(ui.ctx(), &model, nav.settled.then_some((cam, boxed)), may_swap, &mut self.card, card_ready);
+        let Some((_, scene)) = &ed.orbit.scene else { return };
+        let scene = Arc::clone(scene);
         let mesh = match ed.orbit.card_mesh(ui.ctx(), &mut self.card, card_ready) {
             crate::orbit::OnCard::Loading => {
                 ed.orbit.wait(ui.ctx(), &p, &self.card, pane, t("Loading 3D view onto the card…"), false);
@@ -4162,8 +4186,6 @@ impl BimApp {
         // Half the pixels while the hand, the wheel or the 3D mouse move the camera, as in the project's 3D view.
         let scale = if nav.settled { bimcraft_core::view3d::PictureScale::Full } else { bimcraft_core::view3d::PictureScale::Half };
         // Selection Box: what the box cuts, filled as the project's 3D view fills it, once the worker has cut it.
-        let look3 = bimcraft_core::graphics::Look::of_3d(&model);
-        let boxed = look3.section_box();
         let caps = boxed
             .filter(|_| self.cut_fills_3d && look3.style() != bimcraft_core::graphics::VisualStyle::Wireframe)
             .and_then(|cut| ed.orbit.caps_for(ui.ctx(), &model, cut));

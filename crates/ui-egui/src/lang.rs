@@ -243,7 +243,7 @@ pub(crate) fn assume_cjk_font(ctx: &Context) {
 
 /// `english` in the interface's language.
 pub fn t(english: &str) -> &str {
-    translated_in(get(), english).unwrap_or(english)
+    crate::keys::kept(translated_in(get(), english).unwrap_or(english))
 }
 
 /// `english` in `lang`, when a non-English interface catalog has a finished translation.
@@ -345,6 +345,9 @@ pub fn element_category(model: &bimcraft_core::model::Model, id: bimcraft_core::
 pub fn category(category: &str, several: bool) -> String {
     let (one, many) = match category {
         "wall" => (msg!("category", "Wall"), msg!("category-plural", "Walls")),
+        "view" => (msg!("category", "View"), msg!("category-plural", "Views")),
+        "materiallayer" => (msg!("category", "Material Layer"), msg!("category-plural", "Material Takeoff")),
+        "annotation" => (msg!("category", "Generic Annotation"), msg!("category-plural", "Generic Annotations")),
         "keynote" => (msg!("category", "Keynote"), msg!("category-plural", "Keynotes")),
         "wallsweep" => return t(if several { "Wall Sweeps" } else { "Wall Sweep" }).to_string(),
         "door" => (msg!("category", "Door"), msg!("category-plural", "Doors")),
@@ -364,6 +367,7 @@ pub fn category(category: &str, several: bool) -> String {
         "viewport" => (msg!("category", "Viewport"), msg!("category-plural", "Viewports")),
         "column" => (msg!("category", "Column"), msg!("category-plural", "Columns")),
         "fascia" => (msg!("category", "Fascia"), msg!("category-plural", "Fascias")),
+        "dormercut" => (msg!("category", "Dormer Cut"), msg!("category-plural", "Dormer Cuts")),
         "downspout" => (msg!("category", "Downspout"), msg!("category-plural", "Downspouts")),
         "gutter" => (msg!("category", "Gutter"), msg!("category-plural", "Gutters")),
         "component" => (msg!("category", "Component"), msg!("category-plural", "Components")),
@@ -407,6 +411,7 @@ pub fn category(category: &str, several: bool) -> String {
         "toposolid" => (msg!("category", "Toposolid"), msg!("category-plural", "Toposolids")),
         "toposurface" => (msg!("category", "Toposurface"), msg!("category-plural", "Toposurfaces")),
         "region" => (msg!("category", "Filled Region"), msg!("category-plural", "Filled Regions")),
+        "stairstorey" => (msg!("category", "Stair Storey"), msg!("category-plural", "Stair Storeys")),
         "massfloor" => (msg!("category", "Mass Floor"), msg!("category-plural", "Mass Floors")),
         // A type category, not an element's: its types under Families, Type Properties' system family.
         "framing" => (msg!("category", "Framing"), msg!("category-plural", "Framing Types")),
@@ -448,7 +453,7 @@ pub fn category(category: &str, several: bool) -> String {
         "groundconductor" => (msg!("category", "Earthing Conductor"), msg!("category-plural", "Earthing Conductors")),
         "text" => (msg!("category", "Text Note"), msg!("category-plural", "Text Notes")),
         "table" => (msg!("category", "TextTable"), msg!("category-plural", "TextTables")),
-        "graphiclegend" => (msg!("category", "Graphic Legend"), msg!("category-plural", "Graphic Legends")),
+        "graphiclegend" => (msg!("category", "Type Elevation"), msg!("category-plural", "Type Elevations")),
         "line" => (msg!("category", "Detail Line"), msg!("category-plural", "Lines")),
         "revision" => (msg!("category", "Revision"), msg!("category-plural", "Revisions")),
         "revisioncloud" => (msg!("category", "Revision Cloud"), msg!("category-plural", "Revision Clouds")),

@@ -670,11 +670,12 @@ impl<'a> Scene<'a> {
                 Element::Column(c) | Element::StructuralColumn(c) | Element::Footing(c) if c.level == level => {
                     // Only the columns near the cursor are worked out: the box its type can fill, turned any way. One whose type is
                     // gone has no outline and keeps its centre, as it always had.
-                    let half = m.column_type(e).map_or(0.0, |t| t.width.hypot(t.depth) / 2.0);
+                    let half = m.column_type(e).map_or(0.0, |t| t.width.hypot(t.depth) / 2.0)
+                        + crate::model::MemberSide::COLUMN.iter().map(|side| m.member_max_side_thickness(e, *side)).fold(0.0, f64::max);
                     if !near(&[c.at - P2(half, half), c.at + P2(half, half)]) {
                         continue;
                     }
-                    let outline = m.column_outline(e);
+                    let outline = m.column_finished_outline(e, None);
                     s.points.push((c.at, Kind::Centre, of));
                     if m.column_type(e).is_some_and(|t| t.round) {
                         // A round one has no corners: the 24-gon's vertices due east, north, west and south of its centre.
@@ -711,7 +712,11 @@ impl<'a> Scene<'a> {
                     // The corners of its outline as the plan fills it: mitred where it joins, so a click near a
                     // mitre lands on the corner that is there, not in the air where the rectangle was. The axis
                     // keeps its line, which is what a run is picked and turned by.
-                    s.points.extend(crate::runs::outline(m, id).into_iter().map(|q| (q, Kind::Endpoint, of)));
+                    if matches!(e, Element::Beam(_)) && m.member_clad(e, None) {
+                        s.points.extend(m.beam_finished_footprint(e, None).into_iter().map(|q| (q, Kind::Endpoint, of)));
+                    } else {
+                        s.points.extend(crate::runs::outline(m, id).into_iter().map(|q| (q, Kind::Endpoint, of)));
+                    }
                     s.lines.push((r.start, r.end, of));
                 }
                 // Its outline and symbols were added above, among the nearest; its insertion point always.
@@ -733,7 +738,7 @@ impl<'a> Scene<'a> {
                     s.points.extend(f.shape.points.iter().map(|x| (x.at, Kind::Endpoint, of)));
                     s.lines.extend(f.shape.lines.iter().map(|l| (l.a, l.b, of)));
                 }
-                Element::Ceiling(c) if c.level == level => {
+                Element::Ceiling(c) if c.level == level && m.ceiling_standing_at(c, look.phase()) => {
                     s.points.extend(ring(&c.boundary));
                     c.openings.iter().for_each(|o| s.points.extend(ring(o)));
                 }
@@ -747,7 +752,7 @@ impl<'a> Scene<'a> {
                 }
                 Element::Roof(r) if r.level == level || Some(r.level) == above => {
                     s.points.extend(ring(&r.boundary));
-                    r.courtyards.iter().chain(&r.openings).for_each(|o| s.points.extend(ring(o)));
+                    r.courtyards.iter().chain(r.holes()).for_each(|o| s.points.extend(ring(o)));
                     // A flat one's shape points, and its split lines to run along, as a floor's.
                     s.points.extend(r.shape.points.iter().map(|x| (x.at, Kind::Endpoint, of)));
                     s.lines.extend(r.shape.lines.iter().map(|l| (l.a, l.b, of)));
@@ -775,7 +780,7 @@ impl<'a> Scene<'a> {
                 // A scope box's corners, its edges' middles and its edges, in every plan it may be drawn in.
                 Element::ScopeBox(b) if near(&b.outline) => s.ring(&b.outline, of),
                 Element::CadImport(ci) if ci.level == level => cad_scene(&mut s, m, ci, p, window, look, id),
-                Element::Image(im) if im.snaps && im.level == level && im.view.is_none_or(|v| v == m.guid(view)) => {
+                Element::Image(im) if im.snaps && im.level == Some(level) && im.view.is_none_or(|v| v == m.guid(view)) => {
                     pdf_scene(&mut s, m, im, p, window, id)
                 }
                 _ => {}
@@ -1169,31 +1174,21 @@ fn pdf_scene(s: &mut Scene, m: &Model, im: &crate::model::PlacedImage, p: P2, wi
     if !(pw > 0.0 && ph > 0.0 && im.width > 0.0 && h > 0.0) {
         return;
     }
-    let (left, top, w) = (im.at.0 - im.width / 2.0, im.at.1 + h / 2.0, im.width);
-    let place = |q: [f32; 2]| {
-        let (mut u, mut v) = (f64::from(q[0]) / pw, f64::from(q[1]) / ph);
-        if im.flip_x {
-            u = 1.0 - u;
-        }
-        if im.flip_y {
-            v = 1.0 - v;
-        }
-        P2(left + u * w, top - v * h)
-    };
-    // The window on the page, points: its corners taken back through the image, flipped or not.
+    let place = |q: [f32; 2]| im.place(h, im.shown_at((f64::from(q[0]) / pw, f64::from(q[1]) / ph)));
+    // The window on the page, points: its corners taken back through the image, turned, cropped, flipped or not.
     let unplace = |q: P2| {
-        let (mut u, mut v) = ((q.0 - left) / w, (top - q.1) / h);
-        if im.flip_x {
-            u = 1.0 - u;
-        }
-        if im.flip_y {
-            v = 1.0 - v;
-        }
+        let (u, v) = im.picture_at(im.unplace(h, q));
         [(u * pw) as f32, (v * ph) as f32]
     };
-    let (a, b) = (unplace(P2(p.0 - window, p.1 - window)), unplace(P2(p.0 + window, p.1 + window)));
-    let (lo, hi) = ([a[0].min(b[0]), a[1].min(b[1])], [a[0].max(b[0]), a[1].max(b[1])]);
+    let around = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(x, y)| unplace(p + P2(x * window, y * window)));
+    let (mut lo, mut hi) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
+    for q in around {
+        (lo, hi) = ([lo[0].min(q[0]), lo[1].min(q[1])], [hi[0].max(q[0]), hi[1].max(q[1])]);
+    }
     let near = |b: [f32; 4]| b[0] <= hi[0] && b[2] >= lo[0] && b[1] <= hi[1] && b[3] >= lo[1];
+    let [l, t, r, b] = im.crop.unwrap_or_default();
+    let on_page = |u: f64, v: f64| [(u * pw) as f32, (v * ph) as f32];
+    let cropped = im.crop.map(|_| (on_page(l, t), on_page(1.0 - r, 1.0 - b)));
     let mut edges = 0;
     let mut take = |s: &mut Scene, pts: &[[f32; 2]], closed: bool| {
         let close = closed.then(|| pts.last().copied().zip(pts.first().copied())).flatten();
@@ -1201,6 +1196,15 @@ fn pdf_scene(s: &mut Scene, m: &Model, im: &crate::model::PlacedImage, p: P2, wi
             if edges >= MAX_PDF_EDGES {
                 return;
             }
+            // What its crop cuts off isn't there to snap to.
+            let (a, b) = match cropped {
+                Some((lo, hi)) => {
+                    let mm = |q: [f32; 2]| P2(f64::from(q[0]), f64::from(q[1]));
+                    let Some((a, b)) = crate::render::clip(mm(a), mm(b), mm(lo), mm(hi)) else { continue };
+                    ([a.0 as f32, a.1 as f32], [b.0 as f32, b.1 as f32])
+                }
+                None => (a, b),
+            };
             if !near([a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])]) {
                 continue;
             }
@@ -1629,7 +1633,9 @@ fn outlines(
                 }
                 // Near an edge of its outline or of any opening: a big slab's hole in its middle is far from its outer edge.
                 Element::Floor(f) if slabs && f.level == level => Some((edges(&f.boundary, &f.openings), *id)),
-                Element::Ceiling(c) if slabs && c.level == level => Some((edges(&c.boundary, &c.openings), *id)),
+                Element::Ceiling(c) if slabs && c.level == level && m.ceiling_standing_at(c, look.phase()) => {
+                    Some((edges(&c.boundary, &c.openings), *id))
+                }
                 _ => None,
             })
             .filter(|(d, _)| *d <= window)

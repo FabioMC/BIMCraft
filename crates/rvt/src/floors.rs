@@ -417,6 +417,8 @@ pub(crate) fn import(cx: &mut Import, f: &Facts, g: &Gathered) {
                         boundary: ring(&p.outer),
                         openings: p.holes.iter().map(|h| ring(h)).collect(),
                         offset: s.offset,
+                        slopes: Vec::new(),
+                        flat_at: None,
                         params: Default::default(),
                         sketch: Vec::new(),
                         pattern_origin: None,
@@ -424,6 +426,7 @@ pub(crate) fn import(cx: &mut Import, f: &Facts, g: &Gathered) {
                         pattern_lock: None,
                         joined_by: Vec::new(),
                         void_cuts: Vec::new(),
+                        compositions: Vec::new(),
                     };
                     let id = cx.model.insert(Element::Ceiling(ceiling));
                     cx.from.insert(id, format!("Ceiling {}", r.id));

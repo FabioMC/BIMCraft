@@ -8,6 +8,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use super::cells::{self, typed};
+use super::groups::{self, Line};
 use super::{Alignment, Column, Kind, Show, Table, cell_look, field_value_with, shown_formatted, table_kept};
 use crate::commands::{bad, flag, only, string};
 use crate::engine::Session;
@@ -32,6 +33,13 @@ const LAYOUT: f64 = 1.0;
 const KEY: &str = "GUID";
 /// What that column says in the totals' row.
 const TOTAL: &str = "total";
+/// What it says in a group's heading.
+const OPENS: &str = "heading";
+
+/// Which of them band `b` of `t` is marked with.
+fn marked(t: &Table, b: usize) -> &'static str {
+    if t.bands.get(b).is_some_and(|b| b.footer) { TOTAL } else { OPENS }
+}
 
 /// The most schedules in one workbook, rows in all of them, and columns in one.
 const MAX_SCHEDULES: usize = 64;
@@ -51,16 +59,18 @@ const READ_ONLY: [u8; 3] = [242, 242, 242];
 const READ_ONLY_INK: [u8; 3] = [110, 110, 110];
 const HEADING: [u8; 3] = [221, 226, 232];
 
-/// What one of a file's unit is in the model's (mm, m², m³), and the unit's name; 1 and none for what has no unit.
-fn unit(m: &Model, kind: Kind) -> (f64, &'static str) {
-    match kind {
-        Kind::Length => length_unit(m.units),
+/// What one of the unit column `c` is in in a file is in the model's (mm, m², m³), and the unit's name; 1 and none for what has
+/// no unit.
+fn unit(m: &Model, c: &Column) -> (f64, &'static str) {
+    let (units, display) = super::in_unit(m.units, &m.display, c.kind, c.format.as_ref());
+    match c.kind {
+        Kind::Length => length_unit(units),
         // How many of the unit are in a square metre, and in a cubic one.
-        Kind::Area => match m.display.area(m.units, 1e6) {
+        Kind::Area => match display.area(units, 1e6) {
             (n, name) if n > 0.0 => (1.0 / n, name),
             _ => (1.0, "m²"),
         },
-        Kind::Volume => match m.display.volume(m.units, 1e9) {
+        Kind::Volume => match display.volume(units, 1e9) {
             (n, name) if n > 0.0 => (1.0 / n, name),
             _ => (1.0, "m³"),
         },
@@ -97,9 +107,9 @@ fn tidy(x: f64) -> f64 {
 
 /// A column's heading with its unit.
 fn titled(m: &Model, c: &Column) -> String {
-    match unit(m, c.kind).1 {
-        "" => c.heading.clone(),
-        u => format!("{} ({u})", c.heading),
+    match unit(m, c).1 {
+        "" => c.full_heading(),
+        u => format!("{} ({u})", c.full_heading()),
     }
 }
 
@@ -146,16 +156,12 @@ fn format_of(m: &Model, c: &Column, no_zero: bool) -> String {
     }
 }
 
-/// The key of each row: its first element's GUID, and which of them where one element has several rows; a group's totals, [`TOTAL`].
+/// The key of each row: its first element's GUID, and which of them where one element has several rows.
 fn keys(m: &Model, t: &Table) -> Vec<String> {
     let mut seen: BTreeMap<Guid, usize> = BTreeMap::new();
     t.ids
         .iter()
-        .enumerate()
-        .map(|(r, ids)| {
-            if t.is_footer(r) {
-                return TOTAL.to_string();
-            }
+        .map(|ids| {
             let Some(first) = ids.first() else { return String::new() };
             let guid = m.guid(*first);
             let n = seen.entry(guid).or_insert(0);
@@ -168,10 +174,9 @@ fn keys(m: &Model, t: &Table) -> Vec<String> {
 /// The totals as a row of cells, the word for them under the first column that has none.
 fn totals(m: &Model, sc: &Schedule, t: &Table) -> Option<Vec<Cell>> {
     let sums = t.totals.as_ref()?;
-    let mut row: Vec<Cell> = sums.iter().zip(&t.columns).map(|(v, c)| told(m.language, unit(m, c.kind).0, v)).collect();
+    let mut row: Vec<Cell> = sums.iter().zip(&t.columns).map(|(v, c)| told(m.language, unit(m, c).0, v)).collect();
     if let Some(first) = row.first_mut().filter(|c| **c == Cell::Empty) {
-        let word = sc.total_label.clone().unwrap_or_else(|| m.language.word(super::summary_word(sc)).to_string());
-        *first = Cell::Text(word);
+        *first = Cell::Text(super::total_label(sc, t.ids.iter().map(Vec::len).sum(), &|w| m.language.word(w).to_string()));
     }
     Some(row)
 }
@@ -233,7 +238,7 @@ fn sheet(m: &Model, view: Option<Id>, sc: &Schedule, t: &Table, number: usize, m
     let name = out.free_name(&name);
     let guid = view.map(|id| m.guid(id).to_string()).unwrap_or_default();
     memory.push(vec![wrote("schedule"), plain(Cell::Number(number as f64)), wrote(guid), wrote(sc.name.clone()), wrote(sc.category())]);
-    let units: Vec<(f64, &str)> = t.columns.iter().map(|c| unit(m, c.kind)).collect();
+    let units: Vec<(f64, &str)> = t.columns.iter().map(|c| unit(m, c)).collect();
     for (c, (per, _)) in t.columns.iter().zip(&units) {
         let kind = serde_json::to_value(c.kind).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
         memory.push(vec![wrote("column"), wrote(titled(m, c)), wrote(c.field.clone()), wrote(kind), plain(Cell::Number(*per))]);
@@ -261,12 +266,23 @@ fn sheet(m: &Model, view: Option<Id>, sc: &Schedule, t: &Table, number: usize, m
         Alignment::Left => matches!(kind, Kind::Text | Kind::YesNo | Kind::Image).then_some("left"),
     };
     let keys = keys(m, t);
+    // Its rows as the sheet has them, its groups' headings and totals among them, and where each row stands there.
+    let lines = t.lines();
+    let mut stand = vec![0usize; t.rows.len()];
+    for (at, line) in lines.iter().enumerate() {
+        if let Line::Row(r) = line
+            && let Some(s) = stand.get_mut(*r)
+        {
+            *s = at;
+        }
+    }
     // Each photo over its cell, its name, which is what comes back, under it.
-    let photos: Vec<book::Placed> =
-        crate::photos::in_table(m, t).iter().map(|((r, c), picture)| out.place(picture, r + 1, c + 1)).collect();
+    let photos: Vec<book::Placed> = (crate::photos::in_table(m, t).iter())
+        .filter_map(|((r, c), picture)| Some(out.place(picture, stand.get(*r)? + 1, c + 1)))
+        .collect();
     let pictured: BTreeSet<(usize, usize)> = photos.iter().map(|p| (p.row, p.col)).collect();
     let heights: BTreeMap<usize, f64> = photos.iter().map(|p| (p.row, book::PICTURE_ROW)).collect();
-    let total_row = |cells: Vec<Cell>, out: &mut Book| -> Vec<Put> {
+    let total_row = |key: &str, cells: Vec<Cell>, out: &mut Book| -> Vec<Put> {
         let put = |(i, (cell, c)): (usize, (Cell, &Column))| {
             let style = out.style(Style {
                 bold: true,
@@ -277,15 +293,20 @@ fn sheet(m: &Model, view: Option<Id>, sc: &Schedule, t: &Table, number: usize, m
             });
             Put { cell, formula: None, style }
         };
-        std::iter::once(wrote(TOTAL)).chain(cells.into_iter().zip(&t.columns).enumerate().map(put)).collect()
+        std::iter::once(wrote(key)).chain(cells.into_iter().zip(&t.columns).enumerate().map(put)).collect()
     };
-    for (r, ((row, ids), key)) in t.rows.iter().zip(&t.ids).zip(&keys).enumerate() {
-        // A group's totals: nothing to type in, and nothing to read back.
-        if t.is_footer(r) {
-            let sums = row.iter().zip(&units).map(|(v, u)| told(m.language, u.0, v)).collect();
-            rows.push(total_row(sums, out));
-            continue;
-        }
+    for (at, line) in lines.iter().enumerate() {
+        let r = match line {
+            Line::Row(r) => *r,
+            // A group's heading or totals: nothing to type in, and nothing to read back.
+            Line::Band(b) => {
+                let said = t.bands.get(*b).map(|b| groups::row(m, &t.columns, b)).unwrap_or_default();
+                let cells = said.iter().zip(&units).map(|(v, u)| told(m.language, u.0, v)).collect();
+                rows.push(total_row(marked(t, *b), cells, out));
+                continue;
+            }
+        };
+        let (Some(row), Some(ids), Some(key)) = (t.rows.get(r), t.ids.get(r), keys.get(r)) else { continue };
         let e = ids.first().and_then(|id| m.elements.get(*id));
         let mut line = vec![wrote(key.clone())];
         let mut said = vec![wrote("row"), wrote(key.clone())];
@@ -310,7 +331,7 @@ fn sheet(m: &Model, view: Option<Id>, sc: &Schedule, t: &Table, number: usize, m
                 wrap: matches!(&cell, Cell::Text(t) if t.contains('\n')),
                 format: formats.get(i).cloned().unwrap_or_default(),
                 open,
-                low: pictured.contains(&(r + 1, i + 1)),
+                low: pictured.contains(&(at + 1, i + 1)),
                 ..Style::default()
             });
             if let (true, Some(e), Some(id), Some(runs)) = (open, e, ids.first(), stretches.get_mut(i)) {
@@ -325,8 +346,8 @@ fn sheet(m: &Model, view: Option<Id>, sc: &Schedule, t: &Table, number: usize, m
                     });
                 let room = runs.len() < MAX_STRETCHES;
                 match runs.last_mut() {
-                    Some((_, to, l, _)) if *to + 1 == r && l == list => *to = r,
-                    _ if !list.is_empty() && room => runs.push((r, r, list.clone(), *only)),
+                    Some((_, to, l, _)) if *to + 1 == at && l == list => *to = at,
+                    _ if !list.is_empty() && room => runs.push((at, at, list.clone(), *only)),
                     _ => {}
                 }
             }
@@ -346,7 +367,7 @@ fn sheet(m: &Model, view: Option<Id>, sc: &Schedule, t: &Table, number: usize, m
     let mut choices = Vec::new();
     for (i, runs) in stretches.iter().enumerate() {
         // Rows sorted in the spreadsheet leave their drop-downs behind: only a column of one list insists on it.
-        let one = matches!(runs.as_slice(), [(0, to, ..)] if to + 1 == t.rows.len());
+        let one = matches!(runs.as_slice(), [(0, to, ..)] if to + 1 == lines.len());
         for (from, to, list, only) in runs {
             if let Some(source) = lists.source(list) {
                 let cells = format!("{}:{}", book::place(from + 1, i + 1), book::place(to + 1, i + 1));
@@ -354,13 +375,13 @@ fn sheet(m: &Model, view: Option<Id>, sc: &Schedule, t: &Table, number: usize, m
             }
         }
     }
-    let filter = (!t.rows.is_empty()).then(|| format!("A1:{}", book::place(t.rows.len(), t.columns.len())));
+    let filter = (!t.rows.is_empty()).then(|| format!("A1:{}", book::place(lines.len(), t.columns.len())));
     if let Some(sums) = totals(m, sc, t) {
-        let mut line = total_row(sums, out);
+        let mut line = total_row(TOTAL, sums, out);
         for (i, put) in line.iter_mut().skip(1).enumerate() {
             // Added up in the spreadsheet too, where its column's cells are what the total adds: with groups' totals among them, not.
             put.formula = match put.cell {
-                Cell::Number(sum) if t.footers.is_empty() => {
+                Cell::Number(sum) if t.bands.is_empty() => {
                     let of = |r: &Vec<Value>| r.get(i).and_then(Value::as_f64).unwrap_or(0.0) / units.get(i).map_or(1.0, |u| u.0);
                     let cells: f64 = t.rows.iter().map(of).sum();
                     (!t.rows.is_empty() && (cells - sum).abs() <= 1e-6 * sum.abs().max(1.0))
@@ -519,11 +540,17 @@ fn text_file(c: &str, m: &Model, sc: &Schedule, t: &Table, p: &Value, txt: bool)
         if shown && v.is_number() {
             shown_formatted(show.clone(), c.kind, c.format.as_ref(), v)
         } else {
-            text(told(m.language, unit(m, c.kind).0, v))
+            text(told(m.language, unit(m, c).0, v))
         }
     };
-    for (row, key) in t.rows.iter().zip(keys(m, t)) {
-        line(guids.then_some(key).into_iter().chain(t.columns.iter().zip(row).map(|(c, v)| said(c, v))).collect());
+    let keys = keys(m, t);
+    for l in t.lines() {
+        let (key, row) = match l {
+            Line::Row(r) => (keys.get(r).cloned(), t.rows.get(r).cloned()),
+            Line::Band(b) => (Some(marked(t, b).to_string()), t.bands.get(b).map(|b| groups::row(m, &t.columns, b))),
+        };
+        let cells = row.unwrap_or_default();
+        line(guids.then(|| key.unwrap_or_default()).into_iter().chain(t.columns.iter().zip(&cells).map(|(c, v)| said(c, v))).collect());
     }
     if sums && let Some(row) = totals(m, sc, t) {
         line(guids.then(|| TOTAL.to_string()).into_iter().chain(row.into_iter().map(text)).collect());
@@ -697,7 +724,7 @@ fn from_table(m: &Model, rows: Vec<(usize, Vec<Said>)>, named: Option<&Value>, l
                     is(heading.trim()) || bare.is_some_and(|(h, u)| is(h) && unit_said(c.kind, u).is_some())
                 })?;
                 let c = left.remove(at);
-                let per = bare.and_then(|(_, u)| unit_said(c.kind, u)).unwrap_or_else(|| unit(m, c.kind).0);
+                let per = bare.and_then(|(_, u)| unit_said(c.kind, u)).unwrap_or_else(|| unit(m, c).0);
                 Some((heading, c.field.clone(), c.kind, per))
             })
             .collect()
@@ -825,7 +852,7 @@ fn compare(m: &Model, i: usize, s: &Sheet, rooms: &Rooms, asked: &mut Asked) {
     for (r, cells) in &s.rows {
         let key = cells.get(s.key_at).map(Said::text).unwrap_or_default();
         let key = key.trim();
-        if key == TOTAL || cells.iter().all(Said::is_empty) {
+        if key == TOTAL || key == OPENS || cells.iter().all(Said::is_empty) {
             continue;
         }
         let row = named(key, cells);

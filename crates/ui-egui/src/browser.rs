@@ -266,6 +266,8 @@ enum Act {
     Duplicate(Id, &'static str),
     /// A 3D view's: a duplicate of it, none for the default `{3D}` before anything has made it.
     Duplicate3D(Option<Id>, &'static str),
+    /// A duplicate of the schedule on this page.
+    DuplicateSchedule(Sheet),
     /// A right-click menu's Delete: what the browser's selection holds goes, as Delete takes it.
     DeleteSel,
     /// A right-click menu's command, with its parameters: Delete Type.
@@ -1216,7 +1218,8 @@ impl BimApp {
                         // Ctrl adds the view the window shows first, as the one picked before it.
                         if matches!(sel, BrowserSel::View(_))
                             && self.browser_sel.is_empty()
-                            && let Some(open) = order.iter().find(|s| matches!(s, BrowserSel::View(Pick::View(sh)) if *sh == self.sheet))
+                            && let Some(open) =
+                                order.iter().find(|s| matches!(s, BrowserSel::View(Pick::View(sh)) if *sh == self.tab_sheet()))
                         {
                             self.browser_sel.push(open.clone());
                         }
@@ -1252,6 +1255,7 @@ impl BimApp {
             }
             Act::Duplicate(view, mode) => self.duplicate_view_of(view, mode),
             Act::Duplicate3D(view, mode) => self.duplicate_3d(view, mode),
+            Act::DuplicateSchedule(schedule) => self.duplicate_schedule(schedule),
             Act::Underlay(source) => self.show_as_underlay(source),
             Act::DeleteSel => self.browser_delete(),
             Act::Do(command, params) => {
@@ -1448,8 +1452,8 @@ impl BimApp {
     pub(crate) fn browser_pick_shows_active(&self) -> bool {
         let [pick] = self.browser_picked.as_slice() else { return false };
         match *pick {
-            Pick::View(Sheet::View3D) => self.sheet == Sheet::View3D,
-            Pick::View(sheet) => self.sheet == sheet,
+            Pick::View(Sheet::View3D) => self.tab_sheet() == Sheet::View3D,
+            Pick::View(sheet) => self.tab_sheet() == sheet,
             Pick::View3D(id) => {
                 self.sheet == Sheet::View3D
                     && match (id, self.active_3d()) {
@@ -1475,7 +1479,7 @@ impl BimApp {
     /// A deletion that took the view on screen opens the first plan, or the 3D view when the project has no level left.
     fn leave_deleted_view(&mut self) {
         let m = &self.session.model;
-        let gone = match self.sheet {
+        let gone = match self.tab_sheet() {
             Sheet::Plan(id) | Sheet::Ceiling(id) => m.level(id).is_none() && m.elements.get(id).is_none(),
             Sheet::Section(id) | Sheet::Drafting(id) | Sheet::Table(id) => m.elements.get(id).is_none(),
             Sheet::Paper(id) => m.sheet(id).is_none(),
@@ -1884,7 +1888,7 @@ impl BimApp {
             Sheet::Ceiling(id) if m.plan_view(id).is_some_and(|v| v.ceiling) => Some(DragPlace::View(id)),
             _ => None,
         };
-        Node::leaf(name, Act::Open(sheet), self.sheet == sheet).with_drag(drag)
+        Node::leaf(name, Act::Open(sheet), self.tab_sheet() == sheet).with_drag(drag)
     }
 
     /// Legends: the tables, legends and note blocks on sheets and views, each opening the view that holds it.
@@ -1994,7 +1998,10 @@ impl BimApp {
                 .with_drag(drag)
             }
             (RowKind::Elevation | RowKind::Section, Opens::Section(id)) => {
-                let mut menu = vec![(msg!("Duplicate"), Act::Duplicate(id, "duplicate"))];
+                let mut menu = vec![
+                    (msg!("Duplicate"), Act::Duplicate(id, "duplicate")),
+                    (msg!("Duplicate with Detailing"), Act::Duplicate(id, "detailing")),
+                ];
                 if self.underlay_target().is_some_and(|on| on != id) {
                     menu.push((msg!("Show as Underlay"), Act::Underlay(id)));
                 }
@@ -2016,9 +2023,17 @@ impl BimApp {
                     Some(_) => r.name.clone(),
                     None => t(SCHEDULES.iter().find(|(c, _)| *c == cat).map_or(r.name.as_str(), |(_, n)| n)).to_string(),
                 };
-                self.view_leaf(&name, Sheet::Schedule(cat)).renamed(Ren::BuiltinSchedule(cat)).not_deletable()
+                let menu = vec![(msg!("Duplicate"), Act::DuplicateSchedule(Sheet::Schedule(cat)))];
+                self.view_leaf(&name, Sheet::Schedule(cat)).renamed(Ren::BuiltinSchedule(cat)).not_deletable().with_menu(menu)
             }
-            (_, Opens::Table(id)) => self.view_leaf(&r.name, Sheet::Table(id)).renamed(Ren::View(id)),
+            (_, Opens::Table(id)) => {
+                let node = self.view_leaf(&r.name, Sheet::Table(id)).renamed(Ren::View(id));
+                // A panel schedule, a column schedule or a reinforcement detail isn't duplicated yet.
+                match m.elements.get(id) {
+                    Some(Element::Schedule(_)) => node.with_menu(vec![(msg!("Duplicate"), Act::DuplicateSchedule(Sheet::Table(id)))]),
+                    _ => node,
+                }
+            }
             (_, Opens::Sheet(id)) => {
                 let mut node = self.view_leaf(&r.name, Sheet::Paper(id)).renamed(Ren::Sheet(id));
                 node.sheet = true;
@@ -2075,7 +2090,7 @@ impl BimApp {
             _ => return None,
         };
         let on = match act {
-            Act::Open(sheet) => self.sheet == sheet,
+            Act::Open(sheet) => self.tab_sheet() == sheet,
             _ => false,
         };
         let mut node = Node::leaf(&name, act, on).not_deletable();
@@ -2085,7 +2100,7 @@ impl BimApp {
 
     /// Something 2D drawn on a sheet, listed under it after its views: a click selects it, for Properties.
     fn drawn_leaf(&self, id: Id) -> Option<Node> {
-        let label = sheet_element_label(self.session.model.elements.get(id)?)?;
+        let label = sheet_element_label(&self.session.model, self.session.model.elements.get(id)?)?;
         Some(Node::leaf(&label, Act::Select(id), self.selection == [id]))
     }
 
@@ -2566,11 +2581,16 @@ fn sheet_table_label(tb: &bimcraft_core::table::Table) -> String {
 }
 
 /// A 2D element's short label: its type and its type's name (or a note's first words) where it has one.
-fn sheet_element_label(e: &Element) -> Option<String> {
+fn sheet_element_label(m: &Model, e: &Element) -> Option<String> {
     let titled = |kind: &str, name: &str| {
         if name.trim().is_empty() { kind.to_string() } else { tf("{}: {}", &[kind, name.trim()]) }
     };
     Some(match e {
+        // One that carries another's text on: the words of that one, and which note of theirs it is.
+        Element::Text(n) if n.continues.is_some() => {
+            let words = note_snippet(&bimcraft_core::text::flow::story(m, n).text);
+            titled(tc("category", "Text Note"), &format!("{words} ({})", n.part + 1))
+        }
         Element::Text(n) => titled(tc("category", "Text Note"), &note_snippet(&n.text)),
         Element::Annotation(a) => {
             let name = if a.type_name.trim().is_empty() { a.family.as_str() } else { a.type_name.as_str() };

@@ -256,8 +256,9 @@ impl Modal {
         let (mut bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), title_height(&ctx)), Sense::hover());
         // Out to the content's edge where that is wider, without taking the room, or a dialog once wide would stay wide.
         bar.set_width(bar.width().max(ui.data(|d| d.get_temp::<f32>(self.id.with("content-width"))).unwrap_or(0.0)));
-        let close_rect = Rect::from_min_max(egui::pos2(bar.right() - title_height(&ctx), bar.top()), bar.right_bottom());
-        let title_rect = Rect::from_min_max(bar.left_top(), close_rect.left_bottom());
+        // Match the icon tile at the other end of the bar, independent of the title height.
+        let close_rect = Rect::from_center_size(bar.right_center() - vec2(TILE / 2.0, 0.0), Vec2::splat(TILE));
+        let title_rect = Rect::from_min_max(bar.left_top(), egui::pos2(close_rect.left(), bar.bottom()));
         let drag = ui.interact(title_rect, self.id.with("title"), Sense::drag()).on_hover_cursor(CursorIcon::Grab);
         crate::own_window::drag_by(ui, &drag);
         let mut text = title_rect.shrink2(vec2(6.0, 0.0));
@@ -297,16 +298,18 @@ impl Modal {
         (close, drag)
     }
 
-    /// The dialog laid out in a window of its own, from its top left corner: its frame, title and content. Whether its × was
-    /// clicked, and the rectangle it took.
+    /// Lays out the title and content from the top left of a native window. Returns whether × was clicked and the space it took.
     fn framed<R>(&self, ui: &mut Ui, room: Vec2, mut content: impl FnMut(&mut Ui) -> R) -> (bool, Rect) {
         let width = self.width.min((room.x - FRAME_MARGIN).max(120.0)) + 2.0 * PAD;
         let open = Rect::from_min_size(ui.max_rect().min, vec2(width, room.y));
         let mut close = false;
         // Under an id of its own, the same for the unseen measuring and the window itself: what the form's scroll areas learned
         // while it was measured (that one needs its bar) is what they know when the window opens.
+        // The viewport paints the surface and outline. Keep the dialog's padding and stroke width for layout.
+        let mut frame = studio_frame(ui.ctx()).fill(egui::Color32::TRANSPARENT).shadow(egui::epaint::Shadow::NONE);
+        frame.stroke.color = egui::Color32::TRANSPARENT;
         let shown = ui.scope_builder(UiBuilder::new().scope_id(self.id.with("own-dialog")).max_rect(open), |ui| {
-            studio_frame(ui.ctx()).show(ui, |ui| {
+            frame.show(ui, |ui| {
                 self.fit(ui, room);
                 let (shut, _) = self.title_bar(ui);
                 close = shut;
@@ -372,12 +375,15 @@ impl Modal {
         let size = ctx.data(|d| d.get_temp::<Vec2>(size_id)).unwrap_or(vec2(width, self.min_height.max(160.0)));
         let main = ctx.input(|i| i.viewport().inner_rect).unwrap_or(ctx.content_rect());
         let pos = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(pos_id, || main.center() - size / 2.0));
+        // See-through with its ground painted round where the desktop shows that (macOS, Wayland), in the Floating layout.
+        let round = crate::own_window::see_through(ctx);
         let builder = crate::own_window::borderless(ViewportBuilder::default())
             .with_title(&self.title)
             .with_position(pos)
             .with_inner_size(size)
             .with_resizable(false)
             .with_minimize_button(false)
+            .with_transparent(round)
             .with_window_level(crate::own_window::level(crate::own_window::app_focused(ctx)));
         let (close, measured) = ctx.show_viewport_immediate(id, builder, |ui, _| {
             let ctx = ui.ctx().clone();
@@ -385,8 +391,11 @@ impl Modal {
             let here = ctx.viewport_id();
             ctx.data_mut(|d| d.insert_temp(Id::unique((ROOM, here)), room));
             let all = ui.max_rect();
-            ui.painter().rect_filled(all, 0.0, ctx.global_style().visuals.window_fill);
-            ui.painter().rect_stroke(all, 0.0, Stroke::new(1.0, pal().border), egui::StrokeKind::Inside);
+            // The window is opaque and its ground square, or see-through and its ground round. One surface also covers any
+            // space added for a popup.
+            let stroke = ctx.global_style().visuals.window_stroke();
+            let corners = if round { crate::style::WINDOW_RADIUS } else { 0 };
+            ui.painter().rect(all, corners, pal().surface, stroke, egui::StrokeKind::Inside);
             // Every pass of the window draws the dialog: egui runs a pass again when it meets something new (a grid), and
             // that pass is the one shown, so a dialog drawn only in the first came up empty and shrank to its title.
             let (close, dialog) = self.framed(ui, room, &mut content);
@@ -445,8 +454,10 @@ fn holding(window: Rect, dialog: Rect, popups: &[Rect]) -> Vec2 {
 }
 
 /// The dialog's own frame in the surface's colour, as the Studio dialogs are: its sides padded and its bars set to its edges.
+/// Its corners are the layout's: round in Floating, square in Compact, as the cards are.
 pub(crate) fn studio_frame(ctx: &Context) -> Frame {
-    Frame::popup(&ctx.global_style()).fill(pal().surface).inner_margin(egui::Margin {
+    let corners = if crate::style::compact() { 0 } else { crate::style::WINDOW_RADIUS };
+    Frame::popup(&ctx.global_style()).fill(pal().surface).corner_radius(corners).inner_margin(egui::Margin {
         left: PAD as i8,
         right: PAD as i8,
         top: 0,
@@ -546,9 +557,6 @@ pub(crate) fn primary<'a>(text: impl Into<String>) -> egui::Button<'a> {
 pub(crate) fn footer<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     ui.add_space(gap(ui.ctx()));
     let y = ui.cursor().top();
-    // The band, painted under the buttons once their row is known: the window's colour and a hairline over it, out to the
-    // window's edges and its rounded corners.
-    let band = ui.painter().add(egui::Shape::Noop);
     // One row's height to lay out in, not what is left of the window: a right-to-left row centred on the cross axis would
     // otherwise sit halfway down the window's height, and the dialog grow to hold it.
     let row = vec2(ui.available_width(), footer_height(ui.ctx()));
@@ -565,10 +573,7 @@ pub(crate) fn footer<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
         ui.allocate_ui_with_layout(vec2(ui.available_width(), 34.0), layout, |ui| add(ui)).inner
     });
     let (left, right) = (ui.max_rect().left() - PAD, ui.max_rect().right() + PAD);
-    let edge = egui::CornerRadius { nw: 0, ne: 0, sw: crate::style::WINDOW_RADIUS - 1, se: crate::style::WINDOW_RADIUS - 1 };
-    let rect = egui::Rect::from_min_max(egui::pos2(left, y), egui::pos2(right, out.response.rect.bottom()));
-    ui.painter().set(band, egui::epaint::RectShape::filled(rect, edge, pal().surface));
-    ui.painter().hline(rect.x_range(), y, Stroke::new(1.0, soft_line()));
+    ui.painter().hline(left..=right, y, Stroke::new(1.0, soft_line()));
     let result = out.inner;
     // Dialogs apply their commands after drawing. Paint the resulting validation message on the next frame,
     // even when the pointer stays on a button that was already hovered.
