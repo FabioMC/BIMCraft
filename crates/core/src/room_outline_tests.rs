@@ -1105,3 +1105,63 @@ fn a_bathroom_with_its_own_floor_takes_ceramic_from_its_room_not_the_bedrooms() 
     assert_eq!(bed_floor["element"], bedroom_floor, "{bed_floor}");
     assert_eq!(bed_floor["layers"][0]["material"], "Wood", "{bed_floor}");
 }
+
+#[test]
+fn a_separator_beside_a_corner_still_divides_the_yard() {
+    // The yard as tested: the separator's north end stops beside the corner
+    // it was drawn to, offset by the finish — neither crossing the north
+    // wall's face nor meeting its end. Running the end straight on past
+    // that corner left a corridor open round it: one face, the west room
+    // holding the whole yard, and its finish applied over all of it.
+    let mut s = Session::new();
+    run(&mut s, "wall", json!({"points": [[0, 0], [12000, 0], [12000, 8000], [6150, 8000]]}));
+    run(&mut s, "wall", json!({"points": [[5850, 8000], [0, 8000], [0, 0]]}));
+    let floor = id(&run(&mut s, "floor", json!({"boundary": [[0, 0], [12000, 0], [12000, 8000], [0, 8000]]})));
+    run(&mut s, "room_separator", json!({"points": [[6000, 150], [6000, 7700]]}));
+    let west = id(&run(&mut s, "room", json!({"point": [3000, 4000], "name": "Yard west"})));
+    let west_floor = surface(&mut s, west, "Existing", "floor");
+    assert_eq!(west_floor["element"], floor);
+    let area = west_floor["area_m2"].as_f64().unwrap();
+    assert!((40.0..50.0).contains(&area), "the west area alone, not the whole yard: {area}");
+}
+
+#[test]
+fn a_floor_in_two_elements_is_finished_as_one_room() {
+    // The bathroom's floor in two slabs: editing one part unifies the
+    // finishing over the whole room instead of leaving the other part
+    // standing as a tear across it.
+    let mut s = Session::new();
+    run(&mut s, "wall", json!({"points": [[0, 0], [8000, 0], [8000, 6000], [0, 6000]], "closed": true}));
+    let west = id(&run(&mut s, "floor", json!({"boundary": [[0, 0], [4000, 0], [4000, 6000], [0, 6000]]})));
+    let east = id(&run(&mut s, "floor", json!({"boundary": [[4000, 0], [8000, 0], [8000, 6000], [4000, 6000]]})));
+    for floor in [west, east] {
+        run(&mut s, "floor_composition", json!({"id": floor, "phase": "Existing", "layers": wood()}));
+    }
+    let bath = id(&run(&mut s, "room", json!({"point": [4000, 3000], "name": "Bath"})));
+    run(
+        &mut s,
+        "room_finishes",
+        json!({"id": bath, "phase": "Existing",
+               "edits": [{"element": west, "surface": "floor", "layers": ceramic()}]}),
+    );
+    let floors: Vec<Value> = finishes(&mut s, bath, "Existing").into_iter().filter(|x| x["surface"] == "floor").collect();
+    assert_eq!(floors.len(), 2, "{floors:?}");
+    for part in &floors {
+        assert_eq!(part["layers"][0]["material"], "Ceramic tile", "{part}");
+        assert_eq!(part["own"], true, "{part}");
+    }
+}
+
+#[test]
+fn a_wall_on_another_level_bounding_the_room_is_listed() {
+    // A wall drawn on the foundation level still bounds the room beside it:
+    // reading only walls of the room's own level left it out of the list.
+    let mut s = Session::new();
+    run(&mut s, "level", json!({"name": "Foundation", "elevation": -200}));
+    run(&mut s, "wall", json!({"points": [[0, 0], [8000, 0], [8000, 6000]], "level": "Foundation", "height": 3200}));
+    run(&mut s, "wall", json!({"points": [[8000, 6000], [0, 6000], [0, 0]]}));
+    let room = id(&run(&mut s, "room", json!({"point": [4000, 3000], "name": "Room"})));
+    let walls: Vec<Value> =
+        finishes(&mut s, room, "Existing").into_iter().filter(|x| x["surface"].as_str().is_some_and(|w| w.starts_with("wall"))).collect();
+    assert!(walls.len() >= 4, "every bounding wall listed: {walls:?}");
+}

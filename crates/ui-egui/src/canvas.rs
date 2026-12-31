@@ -5018,7 +5018,7 @@ impl BimApp {
             let label_at = if face.outward.length() > 0.0 {
                 let anchor = face.plan.iter().fold(P2(0.0, 0.0), |a, q| a + *q) * (1.0 / face.plan.len() as f64);
                 let out = pos(rect.min, view.px(anchor + face.outward * 100.0)) - mid;
-                mid + out.normalized() * 16.0
+                mid + out.normalized() * 34.0
             } else {
                 mid
             };
@@ -5091,24 +5091,52 @@ impl BimApp {
             && let Some(element) = model.elements.get(key.element)
         {
             use bimcraft_core::room_outline::RoomSurfaceKind;
-            let accent = canvas_pal().accent;
+            // The mark a beam or column side gets in its own dialog — glow,
+            // strong line, tag standing off the element naming it by id —
+            // for every surface: a translucent fill over the room's own
+            // demarcation was not seen, and the floor's perimeter could not
+            // be checked against the room's.
+            let accent = crate::curtain::picked_part_color();
             match key.kind {
                 RoomSurfaceKind::Floor | RoomSurfaceKind::Ceiling => {
-                    let regions = bimcraft_core::room_outline::surface_regions(&model, key.element, room, &dialog.phase);
-                    for region in &regions {
-                        let mut mesh = Mesh::default();
-                        for ring in bimcraft_core::room_outline::region_pieces(region) {
-                            let first = mesh.vertices.len() as u32;
-                            for q in &ring {
-                                mesh.colored_vertex(pos(rect.min, view.px(*q)), accent.gamma_multiply(0.35));
+                    // Every part of the room's floor, in however many
+                    // elements: the finishing is unified over the whole
+                    // room, so the mark shows the whole of it, not the
+                    // part picked standing as a tear across it.
+                    let parts: Vec<Id> = bimcraft_core::room_outline::room_surfaces(&model, room, &dialog.phase)
+                        .iter()
+                        .filter(|surface| surface.kind == key.kind)
+                        .map(|surface| surface.element)
+                        .collect();
+                    let parts = if parts.is_empty() { vec![key.element] } else { parts };
+                    let mut anchor: Option<egui::Pos2> = None;
+                    for part in &parts {
+                        let regions = bimcraft_core::room_outline::surface_regions(&model, *part, room, &dialog.phase);
+                        for region in &regions {
+                            let mut mesh = Mesh::default();
+                            for ring in bimcraft_core::room_outline::region_pieces(region) {
+                                let first = mesh.vertices.len() as u32;
+                                for q in &ring {
+                                    mesh.colored_vertex(pos(rect.min, view.px(*q)), accent.gamma_multiply(0.35));
+                                }
+                                for [a, b, c] in geom::triangulate(&ring) {
+                                    mesh.add_triangle(first + a as u32, first + b as u32, first + c as u32);
+                                }
                             }
-                            for [a, b, c] in geom::triangulate(&ring) {
-                                mesh.add_triangle(first + a as u32, first + b as u32, first + c as u32);
+                            p.add(Shape::mesh(mesh));
+                            let pts: Vec<egui::Pos2> = region.boundary.iter().map(|q| pos(rect.min, view.px(*q))).collect();
+                            p.add(Shape::closed_line(pts.clone(), Stroke::new(8.0, accent.gamma_multiply(0.35))));
+                            p.add(Shape::closed_line(pts, Stroke::new(3.5, accent)));
+                            if anchor.is_none() && !region.boundary.is_empty() {
+                                let c = geom::centroid(&region.boundary);
+                                anchor = Some(pos(rect.min, view.px(c)));
                             }
                         }
-                        p.add(Shape::mesh(mesh));
-                        let pts: Vec<Pos2> = region.boundary.iter().map(|q| pos(rect.min, view.px(*q))).collect();
-                        p.add(Shape::closed_line(pts, Stroke::new(3.5, accent)));
+                    }
+                    if let Some(anchor) = anchor {
+                        let name = if matches!(key.kind, RoomSurfaceKind::Floor) { t("Floor") } else { t("Ceiling") };
+                        let ids: Vec<String> = parts.iter().map(|part| format!("#{part}")).collect();
+                        crate::properties::mark_surface_tag(&p, anchor, vec2(1.0, -1.0), &format!("{name} {}", ids.join(" + ")));
                     }
                 }
                 RoomSurfaceKind::Wall(face) => {
@@ -5121,15 +5149,49 @@ impl BimApp {
                         };
                         let a = pos(rect.min, view.px(w.start + dir * from + side * half));
                         let b = pos(rect.min, view.px(w.start + dir * to + side * half));
-                        p.add(Shape::line_segment([a, b], Stroke::new(5.0, accent)));
+                        p.add(Shape::line_segment([a, b], Stroke::new(9.0, accent.gamma_multiply(0.35))));
+                        p.add(Shape::line_segment([a, b], Stroke::new(4.0, accent)));
+                        let mid = a + (b - a) / 2.0;
+                        let away = pos(rect.min, view.px(w.start + side * 100.0)) - pos(rect.min, view.px(w.start));
+                        let face_name = t(if face == bimcraft_core::model::WallFace::Exterior { "exterior" } else { "interior" });
+                        crate::properties::mark_surface_tag(
+                            &p,
+                            mid,
+                            away,
+                            &format!("{} #{} — {} {}", t("Wall"), key.element, face_name, t("face")),
+                        );
                     }
                 }
                 RoomSurfaceKind::Member(side) => {
                     if let Some(face) = model.member_side_face(element, Some(&dialog.phase), side) {
-                        let ring: Vec<Pos2> = face.plan.iter().map(|q| pos(rect.min, view.px(*q))).collect();
-                        if !ring.is_empty() {
+                        let ring: Vec<egui::Pos2> = face.plan.iter().map(|q| pos(rect.min, view.px(*q))).collect();
+                        if ring.len() >= 2 {
+                            if ring.len() == 2 {
+                                p.add(Shape::line(ring.clone(), Stroke::new(9.0, accent.gamma_multiply(0.35))));
+                                p.line_segment([ring[0], ring[1]], Stroke::new(4.0, accent));
+                            } else {
+                                crate::curtain::mark_part(&p, ring.clone(), true);
+                            }
                             let mid = ring.iter().fold(egui::Vec2::ZERO, |a, q| a + q.to_vec2()) / ring.len() as f32;
-                            crate::properties::mark_member_face(&p, ring, side, egui::pos2(mid.x, mid.y));
+                            let mid = egui::pos2(mid.x, mid.y);
+                            let anchor = face.plan.iter().fold(P2(0.0, 0.0), |a, q| a + *q) * (1.0 / face.plan.len() as f64);
+                            let away = if face.outward.length() > 0.0 {
+                                pos(rect.min, view.px(anchor + face.outward * 100.0)) - mid
+                            } else {
+                                vec2(1.0, -1.0)
+                            };
+                            crate::properties::mark_surface_tag(
+                                &p,
+                                mid,
+                                away,
+                                &format!(
+                                    "{} #{} — {} {}",
+                                    t(element.category()),
+                                    key.element,
+                                    crate::properties::member_side_label(side),
+                                    t("side")
+                                ),
+                            );
                         }
                     }
                 }

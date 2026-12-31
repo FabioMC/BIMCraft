@@ -425,8 +425,8 @@ msgid "Copper"
 msgstr "Bakır"
 
 #: crates/core/src/commands.rs:5394
-#: crates/core/src/commands.rs:31848
-#: crates/core/src/commands.rs:32097
+#: crates/core/src/commands.rs:31875
+#: crates/core/src/commands.rs:32124
 msgid "Copy"
 msgstr "Kopyala"
 
@@ -548,7 +548,7 @@ msgstr ""
 msgid "Department"
 msgstr ""
 
-#: crates/core/src/commands.rs:31892
+#: crates/core/src/commands.rs:31919
 msgid "Dependent"
 msgstr "Bağımlı"
 
@@ -575,7 +575,7 @@ msgid "Desk"
 msgstr "Çalışma Masası"
 
 #: crates/core/src/commands/rebar_detail.rs:163
-#: crates/core/src/commands.rs:31484
+#: crates/core/src/commands.rs:31511
 msgid "Detail"
 msgstr "Detay"
 
@@ -624,7 +624,7 @@ msgstr "Dağıtım Panosu"
 msgid "Distribution System"
 msgstr "Dağıtım Sistemi"
 
-#: crates/core/src/commands.rs:26158
+#: crates/core/src/commands.rs:26185
 #: crates/core/src/table.rs:1207
 #: crates/core/src/tag_types.rs:906
 msgid "Door"
@@ -662,7 +662,7 @@ msgstr "Çift Kanatlı Açılır"
 msgid "Down Conductor"
 msgstr "İniş İletkeni"
 
-#: crates/core/src/commands.rs:31555
+#: crates/core/src/commands.rs:31582
 msgid "Drafting"
 msgstr ""
 
@@ -714,9 +714,9 @@ msgstr "Aydınlatma Tesisatı"
 msgid "Electrical Power"
 msgstr "Kuvvet Tesisatı"
 
-#: crates/core/src/commands.rs:31192
-#: crates/core/src/commands.rs:31224
-#: crates/core/src/commands.rs:40201
+#: crates/core/src/commands.rs:31219
+#: crates/core/src/commands.rs:31251
+#: crates/core/src/commands.rs:40228
 #: crates/core/src/schedule/lists.rs:23
 #: crates/core/src/site/colours.rs:51
 msgid "Elevation"
@@ -898,14 +898,14 @@ msgstr "Cam"
 msgid "Grade"
 msgstr ""
 
-#: crates/core/src/commands.rs:26022
-#: crates/core/src/commands.rs:26047
-#: crates/core/src/commands.rs:26050
+#: crates/core/src/commands.rs:26049
+#: crates/core/src/commands.rs:26074
+#: crates/core/src/commands.rs:26077
 #: crates/core/src/table.rs:584
 msgid "Graphic"
 msgstr ""
 
-#: crates/core/src/commands.rs:26159
+#: crates/core/src/commands.rs:26186
 msgid "Graphic Schedule"
 msgstr ""
 
@@ -1283,7 +1283,7 @@ msgstr "İşaret"
 msgid "Masking"
 msgstr "Maskeleme"
 
-#: crates/core/src/commands.rs:22135
+#: crates/core/src/commands.rs:22162
 #: crates/core/src/schedule.rs:2070
 #: crates/core/src/schedule.rs:2144
 #: crates/core/src/tag_types.rs:933
@@ -1345,7 +1345,7 @@ msgid "Membrane"
 msgstr "Membran"
 
 #: crates/core/src/commands.rs:9048
-#: crates/core/src/commands.rs:37330
+#: crates/core/src/commands.rs:37357
 #: crates/core/src/curtain.rs:336
 #: crates/core/src/family.rs:5737
 #: crates/core/src/model.rs:14172
@@ -1951,7 +1951,7 @@ msgid "Roof: Gutter"
 msgstr ""
 
 #: crates/core/src/commands/osm_plans.rs:251
-#: crates/core/src/commands.rs:23804
+#: crates/core/src/commands.rs:23831
 #: crates/core/src/rooms/unplaced.rs:90
 #: crates/core/src/schedule/belongs.rs:37
 #: crates/core/src/tag_types.rs:908
@@ -2086,9 +2086,9 @@ msgstr "Şap"
 msgid "Seat Height"
 msgstr "Oturma Yüksekliği"
 
-#: crates/core/src/commands.rs:31026
-#: crates/core/src/commands.rs:31070
-#: crates/core/src/commands.rs:40200
+#: crates/core/src/commands.rs:31053
+#: crates/core/src/commands.rs:31097
+#: crates/core/src/commands.rs:40227
 #: crates/core/src/schedule/lists.rs:22
 #: crates/core/src/schedule.rs:2039
 #: crates/core/src/schedule.rs:2067
@@ -2556,7 +2556,7 @@ msgstr ""
 msgid "Unit Width"
 msgstr ""
 
-#: crates/core/src/commands.rs:32517
+#: crates/core/src/commands.rs:32544
 msgid "Unnamed"
 msgstr "Adsız"
 
@@ -2783,7 +2783,7 @@ msgstr "Genişlik"
 msgid "Width 2"
 msgstr ""
 
-#: crates/core/src/commands.rs:26158
+#: crates/core/src/commands.rs:26185
 #: crates/core/src/table.rs:1207
 #: crates/core/src/tag_types.rs:907
 msgid "Window"

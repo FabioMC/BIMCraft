@@ -485,6 +485,14 @@ fn rooms_in_phase(m: &Model, level: Guid, at: usize) -> RoomsInPhase {
             separators.push((rs.start, rs.end));
         }
     }
+    // A column standing in the corner is a limit too: the yard's separator
+    // is drawn to the finished face of the column at its north end, offset
+    // from it by the finish, and running the end straight on past the
+    // column's corner left a corridor open round it — the two areas stayed
+    // one face and the finish was applied over the whole yard.
+    for outline in m.bounding_columns(level) {
+        lines.extend(geom::ring_edges(&outline));
+    }
     let wall_edges: Vec<(P2, P2)> = lines.clone();
     let extended: Vec<(P2, P2)> = separators
         .iter()
@@ -512,31 +520,36 @@ fn rooms_in_phase(m: &Model, level: Guid, at: usize) -> RoomsInPhase {
                 // the segment's end — drawn to it, offset by the snap — and
                 // no further: a limit far past its end is an opening, not a
                 // corner stopping short.
-                let hit = hit.or_else(|| {
-                    wall_edges
-                        .iter()
-                        .chain(separators.iter())
-                        .filter_map(|&(c, d)| {
-                            let meet = geom::line_intersection(end, end + way, c, d)?;
-                            let along = (meet - end).dot(way);
-                            (along > TOL && along <= reach && geom::dist_to_segment(meet, c, d) <= 300.0).then_some(along)
-                        })
-                        .min_by(f64::total_cmp)
-                });
-                match hit {
+                if let Some(d) = hit {
                     // Just into the wall it meets, so the face closes at its face.
-                    Some(d) => end + way * (d + 10.0),
-                    None => end,
+                    return end + way * (d + 10.0);
                 }
+                // No segment crossed: the end was drawn to a limit whose
+                // segment stops short of this line, beside its corner — the
+                // yard's separator ending south-west of the column it meets,
+                // offset by the finish. Running straight on past that corner
+                // leaves the gap beside it open and the areas one face.
+                // Close to the nearest point of a limit ahead of the end,
+                // within the snap a drawn end stops short by: a limit
+                // further off is an opening, not a corner stopping short.
+                wall_edges
+                    .iter()
+                    .chain(separators.iter())
+                    .filter_map(|&(c, d)| {
+                        let axis = d - c;
+                        let t = if axis.dot(axis) > 0.0 { ((end - c).dot(axis) / axis.dot(axis)).clamp(0.0, 1.0) } else { 0.0 };
+                        let near = c + axis * t;
+                        let gap = near - end;
+                        (gap.dot(way) > TOL && gap.length() <= 300.0).then_some((gap.length(), near))
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map_or(end, |(_, near)| near)
             };
             (extend(b, a), extend(a, b))
         })
         .collect();
     lines.extend(extended.iter().copied());
     let separators = extended;
-    for outline in m.bounding_columns(level) {
-        lines.extend(geom::ring_edges(&outline));
-    }
     let faces = geom::Faces::new(geom::faces(&lines, TOL));
     let mut rooms = Vec::new();
     for (id, e) in &m.elements {
@@ -722,7 +735,26 @@ fn wall_regions(m: &Model, id: Id, e: &Element, at: usize) -> Result<Vec<Outline
         return Ok(Vec::new());
     }
     let dir = (w.end - w.start) * (1.0 / length);
-    let (rooms, _, _) = rooms_in_phase(m, w.level, at);
+    // The rooms against this wall are the rooms of every level it bounds,
+    // not only of its own level: a wall drawn on the foundation or the slab
+    // level still bounds the room beside it, and reading only its own
+    // level's rooms left that wall out of the room's surfaces altogether.
+    let mut rooms: Vec<RoomInPhase> = Vec::new();
+    for (level_id, e) in &m.elements {
+        let Element::Level(_) = e else { continue };
+        let Some(guid) = m.elements.guid(*level_id) else { continue };
+        if !m.room_bounding(w, guid) {
+            continue;
+        }
+        for room in rooms_in_phase(m, guid, at).0 {
+            if !rooms.iter().any(|r| r.guid == room.guid) {
+                rooms.push(room);
+            }
+        }
+    }
+    if rooms.is_empty() {
+        rooms = rooms_in_phase(m, w.level, at).0;
+    }
     let mut cuts = vec![0.0, length];
     let mut cut_at = |p: P2| {
         let t = (p - w.start).dot(dir);
@@ -765,9 +797,12 @@ fn wall_regions(m: &Model, id: Id, e: &Element, at: usize) -> Result<Vec<Outline
     }
     cuts.sort_by(f64::total_cmp);
     cuts.dedup_by(|a, b| (*a - *b).abs() <= TOL);
-    // A door or a window astride a cut would belong to two stretches.
+    // A door or a window astride a cut belongs to neither stretch alone:
+    // the cut inside its span goes, and the stretches either side of the
+    // opening stand as one. Refusing the whole wall for it left the wall
+    // out of the room's surfaces with no word said.
     if let Some(guid) = m.elements.guid(id) {
-        for (opening_id, opening) in &m.elements {
+        for (_, opening) in &m.elements {
             let host = match opening {
                 Element::Door(o) | Element::Window(o) => o.host,
                 _ => continue,
@@ -780,13 +815,7 @@ fn wall_regions(m: &Model, id: Id, e: &Element, at: usize) -> Result<Vec<Outline
                 _ => 0.0,
             };
             let half = m.opening_type(opening).map_or(0.0, |t| t.width / 2.0);
-            if cuts.iter().any(|t| offset - half + TOL < *t && *t < offset + half - TOL) {
-                return Err(format!(
-                    "opening {opening_id} crosses a room boundary along wall {id} in this phase, so the wall \
-                     is not cut into regions; move the opening wholly into one stretch or give the whole \
-                     wall its composition by phase"
-                ));
-            }
+            cuts.retain(|t| !(offset - half + TOL < *t && *t < offset + half - TOL));
         }
     }
     let half = m.wall_thickness_at(w, m.phases.get(at).map(String::as_str)) / 2.0;
@@ -1407,7 +1436,7 @@ pub fn room_surfaces(m: &Model, room_id: Id, phase: &str) -> Vec<RoomSurface> {
                 }
             }
             Element::Wall(w) => {
-                if refusal(m, e).is_some() || !m.same(w.level, room.level) {
+                if refusal(m, e).is_some() || !m.room_bounding(w, room.level) {
                     continue;
                 }
                 let regions = division_for_room(m, e, *id, phase, guid);

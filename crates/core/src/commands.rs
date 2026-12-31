@@ -21807,6 +21807,33 @@ fn room_finishes(s: &mut Session, p: &Value) -> R {
             }
             checked.push(Edit { element, kind, span, phase: edit_phase, layers });
         }
+        // A room's floor in two elements — the bathroom's two slabs — is
+        // one surface to finish: editing one part unifies the finishing
+        // over the whole room, every part taking the same layers, instead
+        // of the part picked changing and the other standing as a tear
+        // across the floor. The same for a ceiling in parts. An explicit
+        // edit for another part stands as given.
+        let mut unified: Vec<Edit> = Vec::new();
+        for edit in &checked {
+            if matches!(edit.kind, crate::room_outline::RoomSurfaceKind::Floor | crate::room_outline::RoomSurfaceKind::Ceiling) {
+                for surface in crate::room_outline::room_surfaces(&s.model, id, &edit.phase) {
+                    if surface.kind == edit.kind
+                        && surface.element != edit.element
+                        && !checked.iter().any(|e| e.element == surface.element && e.kind == edit.kind && e.phase == edit.phase)
+                        && !unified.iter().any(|e| e.element == surface.element && e.kind == edit.kind && e.phase == edit.phase)
+                    {
+                        unified.push(Edit {
+                            element: surface.element,
+                            kind: edit.kind,
+                            span: None,
+                            phase: edit.phase.clone(),
+                            layers: edit.layers.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        checked.extend(unified);
         // In phase order, so a later phase's snapshot is cloned from the division as
         // the earlier edits left it, whichever order they were configured in.
         let phases = s.model.phases.clone();

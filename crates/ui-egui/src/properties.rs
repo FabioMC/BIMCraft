@@ -3540,6 +3540,27 @@ pub(crate) fn mark_member_face(p: &egui::Painter, ring: Vec<egui::Pos2>, side: M
     p.text(at.center(), Align2::CENTER_CENTER, label, font, pal().accent);
 }
 
+/// The tag naming the surface being configured, standing off the element
+/// as a tag does, with a leader to it: a label centred on a column or a
+/// beam covers the very element it names, and a fill alone over a floor
+/// already demarcated as the room's is not seen at all. The text carries
+/// the element's id, as the Surface list does.
+pub(crate) fn mark_surface_tag(p: &egui::Painter, anchor: egui::Pos2, away: egui::Vec2, text: &str) {
+    if !anchor.is_finite() {
+        return;
+    }
+    let color = crate::curtain::picked_part_color();
+    let away = if away.length() > 0.0 { away.normalized() } else { vec2(1.0, -1.0).normalized() };
+    let font = FontId::proportional(12.0);
+    let size = p.layout_no_wrap(text.to_string(), font.clone(), pal().accent).size() + vec2(12.0, 6.0);
+    let at = Rect::from_center_size(anchor + away * (size.x / 2.0 + 26.0), size);
+    p.line_segment([anchor, at.center() - away * (size.x / 2.0)], Stroke::new(1.5, color));
+    p.circle_filled(anchor, 3.0, color);
+    p.rect_filled(at, 2.0, pal().surface);
+    p.rect_stroke(at, 2.0, Stroke::new(1.5, color), StrokeKind::Inside);
+    p.text(at.center(), Align2::CENTER_CENTER, text, font, pal().accent);
+}
+
 impl BimApp {
     /// What the palette shows and edits: the selection, or, while its filter is on one of the selection's categories, the part of the
     /// selection of that category. The selection itself stays as it is.
@@ -4498,7 +4519,8 @@ impl BimApp {
         });
     }
 
-    /// The one screen, three columns — Rooms, Surface, Finishing — in two
+    /// The one screen — Rooms and Surface in one column, Finishing beside
+    /// them — in two
     /// steps, in a floor plan alone and in the view's own phase: the plan
     /// represents a phase, and the rooms and surfaces are that phase's. Step
     /// 1, in the Rooms column, checks the area: the rooms of the view on
@@ -4563,19 +4585,20 @@ impl BimApp {
             Some(room) if closed => bimcraft_core::room_outline::room_surfaces(model, room.id, &dialog.phase),
             _ => Vec::new(),
         };
-        // Never larger than the screen: the old fixed 760 minimum and 1040
-        // default pushed Apply and Cancel off a smaller window, and the screen
-        // could not even be tested there.
+        // Compact, and never larger than the screen: the designer watches
+        // the room and the surface light in the view behind it, so the
+        // window must leave the project in sight, not cover it. The old
+        // 1280 default stretched over nearly the whole screen.
         let screen = ctx.content_rect().size();
         let max_width = (screen.x - 32.0).max(320.0);
         let max_height = (screen.y - 32.0).max(320.0);
-        let want_width = 1280.0 + if strong { typeprops::PRIORITY } else { 0.0 };
+        let want_width = 900.0 + if strong { typeprops::PRIORITY } else { 0.0 };
         egui::Window::new(t("Room Merge & Cut"))
             .id(UiId::unique("room-merge-cut-window"))
             .open(&mut open)
-            .default_size(vec2(want_width.min(max_width), 640.0_f32.min(max_height)))
-            .min_size(vec2(640.0_f32.min(max_width), 380.0_f32.min(max_height)))
-            .max_size(vec2(max_width, max_height))
+            .default_size(vec2(want_width.min(max_width), 540.0_f32.min(max_height)))
+            .min_size(vec2(760.0_f32.min(max_width), 420.0_f32.min(max_height)))
+            .max_size(vec2((980.0 + if strong { typeprops::PRIORITY } else { 0.0 }).min(max_width), 660.0_f32.min(max_height)))
             .frame(crate::popup::studio_frame(ctx))
             .show(ctx, |ui| {
                 // The lettering and buttons of the Edit Instance Composition
@@ -4617,21 +4640,16 @@ impl BimApp {
                         .color(ui.visuals().error_fg_color),
                     );
                 }
-                let body_height = (ui.available_height() - 84.0).max(120.0);
-                let column_height = (body_height - 30.0).max(80.0);
+                // No scroll of the whole body: each column scrolls in
+                // itself, so the window stays the size it opened and the
+                // footer below is always in sight.
                 ui.add_enabled_ui(in_plan, |ui| {
-                ScrollArea::both()
-                    .id_salt("room-merge-cut-body")
-                    .max_height(body_height)
-                    .min_scrolled_height(body_height)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
                         ui.horizontal_top(|ui| {
                             // Rooms: the rooms and open areas of the view on
                             // screen, and no others, with step 1 — the area and
                             // its perimeter — under the list, in this column.
                             ui.vertical(|ui| {
-                                ui.set_width(320.0);
+                                ui.set_width(300.0);
                                 ui.label(RichText::new(t("Rooms")).strong());
                                 ui.label(RichText::new(tf("in {}", &[&view_title])).small().color(pal().muted));
                                 // The rooms of this view alone, in a combo as the
@@ -4643,7 +4661,7 @@ impl BimApp {
                                     }
                                     None => format!("{} — {}", room.label, t("no boundary")),
                                 };
-                                let picked_text = current.as_ref().map_or_else(|| t("Pick a room").to_string(), &room_text);
+                                let picked_text = current.as_ref().map_or_else(|| t("Pick a room").to_string(), room_text);
                                 let mut picked = dialog.id;
                                 egui::ComboBox::from_id_salt("room-merge-cut-room")
                                     .selected_text(picked_text)
@@ -4762,12 +4780,14 @@ impl BimApp {
                                             .color(pal().muted),
                                     );
                                 }
-                            });
-                            ui.separator();
-                            // Surface: what bounds the room picked, enabled
-                            // only with its boundary closed in the phase.
-                            ui.vertical(|ui| {
-                                ui.set_width(300.0);
+                                ui.separator();
+                                // Surface, under the room's description in
+                                // this same column: what bounds the room
+                                // picked, enabled only with its boundary
+                                // closed in the phase. Below the description
+                                // there was empty column; a third column
+                                // beside it only stretched the window over
+                                // the project.
                                 ui.label(RichText::new(t("Surface")).strong());
                                 match &current {
                                     Some(room) if closed => {
@@ -4781,11 +4801,11 @@ impl BimApp {
                                 for (kind, template) in [
                                     (
                                         RoomSurfaceKind::Floor,
-                                        "This room's floor is in {} elements at the same level: {} — {} {} together, of the room's {} {}. Pick a part; the part picked lights in the view, and only that part is remodelled.",
+                                        "This room's floor is in {} elements at the same level: {} — {} {} together, of the room's {} {}. Every part lights in the view, and the finishing is unified over the whole room: editing one part gives every part the same layers.",
                                     ),
                                     (
                                         RoomSurfaceKind::Ceiling,
-                                        "This room's ceiling is in {} elements at the same level: {} — {} {} together, of the room's {} {}. Pick a part; the part picked lights in the view, and only that part is remodelled.",
+                                        "This room's ceiling is in {} elements at the same level: {} — {} {} together, of the room's {} {}. Every part lights in the view, and the finishing is unified over the whole room: editing one part gives every part the same layers.",
                                     ),
                                 ] {
                                     let parts: Vec<&RoomSurface> = surfaces.iter().filter(|s| s.kind == kind).collect();
@@ -4820,7 +4840,7 @@ impl BimApp {
                                 }
                                 ScrollArea::vertical()
                                     .id_salt("room-merge-cut-surfaces")
-                                    .max_height(column_height)
+                                    .max_height(170.0)
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
                                         if surfaces.is_empty() {
@@ -4874,7 +4894,7 @@ impl BimApp {
                             ui.separator();
                             // Finishing: the layers of the surface picked.
                             ui.vertical(|ui| {
-                                ui.set_width((ui.available_width() - 16.0).max(480.0));
+                                ui.set_width((ui.available_width() - 16.0).max(440.0));
                                 ui.label(RichText::new(t("Finishing")).strong());
                                 match &current {
                                     Some(room) if closed => {
@@ -4936,7 +4956,7 @@ impl BimApp {
                                 ui.add_enabled_ui(editable, |ui| {
                                     ScrollArea::vertical()
                                         .id_salt("room-merge-cut-layers")
-                                        .max_height((column_height - 90.0).max(80.0))
+                                        .max_height(240.0)
                                         .auto_shrink([false, false])
                                         .show(ui, |ui| {
                                             egui::Grid::new(("room-merge-cut-layers", id))
@@ -5098,7 +5118,6 @@ impl BimApp {
                                 }
                             });
                         });
-                    });
                 });
                 crate::popup::footer(ui, |ui| {
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
