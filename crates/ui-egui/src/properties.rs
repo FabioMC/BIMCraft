@@ -107,11 +107,21 @@ pub(crate) struct WallCompositionDialog {
     regions: RegionChoice,
 }
 
-/// Room Merge & Cut while it is open: the room, the phase and surface being shown, its
-/// layers as they stand there, and the surfaces edited in this sitting across phases.
-/// Kept in the app, as the composition dialogs are: configuring the room's surfaces
-/// and phases in any order is one sitting, and Apply writes the edited ones together
-/// through `room_finishes`; a surface or phase merely looked at is never written.
+/// Room Merge & Cut while it is open: the room and surface being shown, its
+/// layers as they stand there, and the surfaces edited in this sitting. Kept
+/// in the app, as the composition dialogs are, and Apply writes the edited
+/// ones together through `room_finishes`; a surface merely looked at is never
+/// written. The phase is the view's own: the floor plan represents a phase,
+/// and the rooms and surfaces are that phase's. No room is created here and
+/// no perimeter is drawn here — a room demolished in the demolition keeps
+/// its original area, a new room is placed with the Room tool inside limits
+/// the Room Separator tool drew, in the new construction, and only then does
+/// this screen list the faces bounding it, to unify the new area's finishing
+/// by the room's perimeter. Three columns — Rooms, Surface, Finishing — in
+/// two steps: 1, in the Rooms column, the area is checked, boundary closed
+/// or not, area and perimeter, demarcated in the view, with a word for the
+/// tool that closes it where it does not; 2, only with a boundary closed in
+/// the view's phase, the Surface and Finishing columns enable.
 pub(crate) struct RoomMergeCutDialog {
     pub(crate) id: Option<Id>,
     pub(crate) phase: String,
@@ -161,13 +171,29 @@ pub(crate) struct RegionChoice {
     element_seed: Vec<Layer>,
 }
 
-/// What a room surface is called in the dialog: its element and which surface of it
-/// faces the room, a wall stretch by where it runs.
+/// What a room surface is called in the dialog: a floor or a ceiling by its type,
+/// its level and the area its region covers in the room — an id alone left three
+/// slabs overlapping a bathroom in plan indistinguishable, and which one to remodel
+/// a guess — a wall stretch by where it runs, a member side by its side. The id
+/// stays at the end, for telling two surfaces of one type and level apart.
 fn room_surface_label(model: &Model, surface: &RoomSurface) -> String {
     let element = surface.element;
     match surface.kind {
-        RoomSurfaceKind::Floor => tf("Floor {}", &[&element.to_string()]),
-        RoomSurfaceKind::Ceiling => tf("Ceiling {}", &[&element.to_string()]),
+        RoomSurfaceKind::Floor | RoomSurfaceKind::Ceiling => {
+            let (type_name, level) = match model.elements.get(element) {
+                Some(Element::Floor(f)) => (f.type_name.as_str(), f.level),
+                Some(Element::Ceiling(c)) => (c.type_name.as_str(), c.level),
+                _ => ("", model.guid(element)),
+            };
+            let level = model.level(level).map_or_else(|| level.to_string(), |level| level.name.clone());
+            let (area, unit) = model.area(surface.area);
+            let area = format!("{area:.2} {unit}");
+            if matches!(surface.kind, RoomSurfaceKind::Floor) {
+                tf("Floor — {} · {} · {} (#{})", &[type_name, &level, &area, &element.to_string()])
+            } else {
+                tf("Ceiling — {} · {} · {} (#{})", &[type_name, &level, &area, &element.to_string()])
+            }
+        }
         RoomSurfaceKind::Wall(face) => {
             let face = t(if face == WallFace::Exterior { "exterior" } else { "interior" });
             match surface.span {
@@ -221,6 +247,82 @@ fn room_surface_leave(dialog: &mut RoomMergeCutDialog) {
     if (dialog.own, &dialog.layers) != (dialog.entered.0, &dialog.entered.1) {
         dialog.edits.push(RoomSurfaceEdit { room, phase: dialog.phase.clone(), key, layers: dialog.own.then(|| dialog.layers.clone()) });
     }
+}
+
+/// One room of the view on screen, as Room Merge & Cut lists it in a phase: its
+/// name, what it is in that phase, and its boundary there at the finished faces
+/// where a boundary closes it; none, where none does yet.
+#[derive(Clone)]
+struct RoomInView {
+    id: Id,
+    label: String,
+    status: bimcraft_core::phasing::Status,
+    boundary: Option<bimcraft_core::geom::Region>,
+    point: bimcraft_core::geom::P2,
+}
+
+/// Whether plan point `p` lies in crop `crop`, its edges counting.
+fn in_crop(crop: [bimcraft_core::geom::P2; 2], p: bimcraft_core::geom::P2) -> bool {
+    let (lo, hi) = (crop[0].0.min(crop[1].0), crop[0].0.max(crop[1].0));
+    let (bottom, top) = (crop[0].1.min(crop[1].1), crop[0].1.max(crop[1].1));
+    lo <= p.0 && p.0 <= hi && bottom <= p.1 && p.1 <= top
+}
+
+/// Whether segments `a`-`b` and `c`-`d` meet, ends and lying along each other
+/// counting: the crop test of a room boundary edge crossing the crop.
+fn segments_meet(a: bimcraft_core::geom::P2, b: bimcraft_core::geom::P2, c: bimcraft_core::geom::P2, d: bimcraft_core::geom::P2) -> bool {
+    let side = |p: bimcraft_core::geom::P2, q: bimcraft_core::geom::P2, r: bimcraft_core::geom::P2| (q - p).cross(r - p);
+    let (s1, s2, s3, s4) = (side(a, b, c), side(a, b, d), side(c, d, a), side(c, d, b));
+    let between = |p: bimcraft_core::geom::P2, q: bimcraft_core::geom::P2, r: bimcraft_core::geom::P2| {
+        p.0.min(q.0) - 1.0 <= r.0 && r.0 <= p.0.max(q.0) + 1.0 && p.1.min(q.1) - 1.0 <= r.1 && r.1 <= p.1.max(q.1) + 1.0
+    };
+    ((s1 > 0.0) != (s2 > 0.0) && (s3 > 0.0) != (s4 > 0.0))
+        || (s1.abs() <= 1.0 && between(a, b, c))
+        || (s2.abs() <= 1.0 && between(a, b, d))
+        || (s3.abs() <= 1.0 && between(c, d, a))
+        || (s4.abs() <= 1.0 && between(c, d, b))
+}
+
+/// Whether a room is in the plan on screen: on the plan's level, and — where the
+/// plan is cropped — its point or some of its boundary inside the crop, so a room
+/// the crop cuts through is listed and one wholly outside it is not. The boundary
+/// is read in `phase`, as the list shows it; a room no boundary closes there is
+/// in the view by its point.
+fn room_in_plan(
+    model: &Model,
+    level: Id,
+    crop: Option<[bimcraft_core::geom::P2; 2]>,
+    id: Id,
+    room: &bimcraft_core::model::Room,
+    phase: &str,
+) -> Option<Option<bimcraft_core::geom::Region>> {
+    if !model.same(room.level, level) {
+        return None;
+    }
+    let boundary = bimcraft_core::room_outline::room_boundary(model, id, phase);
+    if let Some(crop) = crop {
+        let shown = in_crop(crop, room.point)
+            || boundary.as_ref().is_some_and(|region| {
+                region.outer.iter().any(|p| in_crop(crop, *p))
+                    || crop.iter().any(|corner| bimcraft_core::model::region_holds(region, *corner))
+                    || region.outer.iter().zip(region.outer.iter().cycle().skip(1)).take(region.outer.len()).any(|(a, b)| {
+                        // An edge crossing the crop with both ends outside it.
+                        let (lo, hi) = (crop[0].0.min(crop[1].0), crop[0].0.max(crop[1].0));
+                        let (bottom, top) = (crop[0].1.min(crop[1].1), crop[0].1.max(crop[1].1));
+                        let corners = [
+                            bimcraft_core::geom::P2(lo, bottom),
+                            bimcraft_core::geom::P2(hi, bottom),
+                            bimcraft_core::geom::P2(hi, top),
+                            bimcraft_core::geom::P2(lo, top),
+                        ];
+                        corners.iter().zip(corners.iter().cycle().skip(1)).take(4).any(|(c, d)| segments_meet(*a, *b, *c, *d))
+                    })
+            });
+        if !shown {
+            return None;
+        }
+    }
+    Some(boundary)
 }
 
 /// Why a region edit cannot be written, where it cannot: a room region is addressed
@@ -3972,13 +4074,19 @@ impl BimApp {
                     self.edit_type();
                 }
                 let refusal = member_id.and_then(|id| model.elements.get(id).and_then(|e| model.member_finish_refusal_at(id, e)));
+                // Room Merge & Cut works only in a floor plan, as its ribbon
+                // button says: disabled elsewhere, with the reason.
+                let room_elsewhere = room_id.is_some() && !self.in_floor_plan();
                 let compose = ui.add_enabled(
-                    refusal.is_none(),
+                    refusal.is_none() && !room_elsewhere,
                     button(if room_id.is_some() { msg!("Room Merge & Cut…") } else { msg!("Edit Instance Composition…") }),
                 );
-                let compose = match &refusal {
-                    Some(why) => compose.on_hover_text(why.as_str()),
-                    None => compose,
+                let compose = match (&refusal, room_elsewhere) {
+                    (Some(why), _) => compose.on_hover_text(why.as_str()),
+                    (None, true) => compose.on_disabled_hover_text(t(
+                        "Room Merge & Cut works in a floor plan: open the floor plan of the level whose rooms are to be finished",
+                    )),
+                    (None, false) => compose,
                 };
                 if compose.clicked()
                     && let Subject::Element(id) = subject
@@ -4328,25 +4436,58 @@ impl BimApp {
         }
     }
 
+    /// The rooms of the view on screen standing in `phase`, by name: only the
+    /// plan's level, and only what its crop shows where it is cropped. None
+    /// where the view on screen is no plan — a section, a 3D view, a schedule —
+    /// which lists no room at all rather than every room of the project, as the
+    /// screen did when it listed the whole project in whatever view it opened.
+    fn rooms_in_active_view(&self, model: &Model, phase: &str) -> Option<Vec<RoomInView>> {
+        if !self.in_floor_plan() {
+            return None;
+        }
+        let key = self.plan_key()?;
+        let level = self.plan_level()?;
+        let crop = model.crop_of(key);
+        let at = model.phases.iter().position(|p| p == phase)?;
+        let mut rooms: Vec<RoomInView> = model
+            .elements
+            .iter()
+            .filter_map(|(id, e)| match e {
+                Element::Room(room) => {
+                    let status = bimcraft_core::phasing::status(model, e, at)?;
+                    let boundary = room_in_plan(model, level, crop, *id, room, phase)?;
+                    let name = if room.name.trim().is_empty() { t("Room").to_string() } else { room.name.clone() };
+                    let label = if room.number.trim().is_empty() { name } else { format!("{name} {}", room.number) };
+                    Some(RoomInView { id: *id, label, status, boundary, point: room.point })
+                }
+                _ => None,
+            })
+            .collect();
+        rooms.sort_by(|a, b| a.label.cmp(&b.label).then(a.id.cmp(&b.id)));
+        Some(rooms)
+    }
+
     /// Room Merge & Cut's own button, and the room's Properties button of the same
-    /// name: one screen for every room and open area, opened on the selected room
-    /// where there is one, else the first room standing in the phase shown.
-    /// Looking writes nothing; no snapshot is cut until an edit is applied.
+    /// name: one screen for the rooms and open areas of the view on screen,
+    /// opened on the area and its perimeter, in the Rooms column, on the selected room
+    /// where it stands in that view, else the first room of the view in the
+    /// phase shown. A room outside the view on screen is never the one opened
+    /// on: the screen is about the area seen, demarcated in that view. Looking
+    /// writes nothing; no snapshot is cut until an edit is applied.
     pub(crate) fn open_room_merge_cut(&mut self, _ctx: &Context, room: Option<Id>) {
         let model = Arc::clone(&self.session.model);
         let phase =
             self.graphics_now().phase.filter(|p| model.phases.contains(p)).or_else(|| model.phases.last().cloned()).unwrap_or_default();
-        let at = model.phases.iter().position(|p| p == &phase).unwrap_or(0);
-        let id = room.filter(|id| matches!(model.elements.get(*id), Some(Element::Room(_)))).or_else(|| {
-            model
-                .elements
-                .iter()
-                .find(|(_, e)| matches!(e, Element::Room(_)) && bimcraft_core::phasing::status(&model, e, at).is_some())
-                .map(|(id, _)| *id)
-        });
-        let mut dialog = RoomMergeCutDialog {
+        let rooms = self.rooms_in_active_view(&model, &phase).unwrap_or_default();
+        let id = match room {
+            // Asked for a room: that one, where the view on screen shows it;
+            // outside the view, none is picked in its place without a word.
+            Some(room) => rooms.iter().find(|r| r.id == room).map(|r| r.id),
+            None => rooms.first().map(|r| r.id),
+        };
+        self.room_finishes_dialog = Some(RoomMergeCutDialog {
             id,
-            phase: phase.clone(),
+            phase,
             surface: None,
             layers: Vec::new(),
             own: false,
@@ -4354,344 +4495,625 @@ impl BimApp {
             seed: Vec::new(),
             entered: (false, Vec::new()),
             edits: Vec::new(),
-        };
-        if let Some(id) = id
-            && let Some(surface) = bimcraft_core::room_outline::room_surfaces(&model, id, &phase).first()
-        {
-            let key = RoomSurfaceKey::of(surface);
-            room_surface_enter(&model, id, &phase, &key, &mut dialog);
-        }
-        self.room_finishes_dialog = Some(dialog);
+        });
     }
 
-    /// The one screen: rooms and open areas on the left, the surfaces bounding
-    /// the room picked in the middle, its layers on the right — floor, ceiling,
-    /// each wall stretch face, each beam and column side facing it, by phase,
-    /// configured here once per room in any order and applied together. The
-    /// window is the designer's to move; the room picked is demarcated in the
-    /// view and the surface picked is lit there, so what is being configured is
-    /// seen while it is configured. An element's own dialog configures only that
-    /// element; a room's finishes are configured only here.
+    /// The one screen, three columns — Rooms, Surface, Finishing — in two
+    /// steps, in a floor plan alone and in the view's own phase: the plan
+    /// represents a phase, and the rooms and surfaces are that phase's. Step
+    /// 1, in the Rooms column, checks the area: the rooms of the view on
+    /// screen — only those, on the plan's level and inside its crop, in a
+    /// combo as the phase is picked elsewhere — the boundary of the room
+    /// picked, closed or not, with its area and perimeter, demarcated in the
+    /// view. Nothing is created or drawn here: where the boundary does not
+    /// close, the screen says what is missing and names the Room or Room
+    /// Separator tool that closes it in the view. Step 2, only with a
+    /// boundary closed, enables the Surface and Finishing columns: the faces
+    /// bounding the room — floor, ceiling, each wall stretch face, each beam
+    /// and column side facing it — configured here once per room and applied
+    /// together, unifying the new area's finishing by the room's perimeter;
+    /// the surface picked is lit in the view, a floor or ceiling region from
+    /// the division as calculated there, before anything is written. An
+    /// element's own dialog configures only that element; a room's finishes
+    /// are configured only here, in the lettering and buttons of the Edit
+    /// Instance Composition dialogs. The footer with Apply and Cancel is
+    /// always in sight: the body scrolls above it, each column in its own
+    /// scroll, and the window is never larger than the screen it opens on.
     pub(crate) fn room_merge_cut_dialog(&mut self, ctx: &Context, model: &Model) {
         let Some(mut dialog) = self.room_finishes_dialog.take() else { return };
-        if !model.phases.contains(&dialog.phase) {
-            dialog.phase = model.phases.last().cloned().unwrap_or_default();
-            dialog.surface = None;
-        }
         let mut apply = false;
         let mut cancel = false;
         let mut open = true;
+        // A room picked in the combo is taken up after the window is drawn:
+        // the boundary and surfaces are read for the room the frame began
+        // with, and changing it under them mid-frame would leave the columns
+        // reading one room's surfaces into another's.
+        let mut pending_room: Option<Id> = None;
         let strong = model.material_priorities;
-        let at = model.phases.iter().position(|p| p == &dialog.phase).unwrap_or(0);
-        // Every room standing in the phase, by name and number: the new rooms the
-        // Room tool and the separator delimited are picked here, not by entering
-        // each element they touch.
-        let mut rooms: Vec<(Id, String, Option<f64>)> = model
-            .elements
-            .iter()
-            .filter_map(|(id, e)| match e {
-                Element::Room(room) if bimcraft_core::phasing::status(model, e, at).is_some() => {
-                    let name = if room.name.trim().is_empty() { t("Room").to_string() } else { room.name.clone() };
-                    let label = if room.number.trim().is_empty() { name } else { format!("{name} {}", room.number) };
-                    let area = bimcraft_core::room_outline::room_boundary(model, *id, &dialog.phase).map(|r| r.area() / 1e6);
-                    Some((*id, label, area))
-                }
-                _ => None,
-            })
-            .collect();
-        rooms.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
-        if dialog.id.is_some_and(|id| !rooms.iter().any(|(room, _, _)| *room == id)) {
-            dialog.id = rooms.first().map(|(id, _, _)| *id);
+        let view_title = self.view_title(self.sheet);
+        // What a room or separator drawn now is made in: the phase of the view
+        // on screen, whatever phase this screen is showing.
+        let view_phase =
+            self.graphics_now().phase.filter(|p| model.phases.contains(p)).or_else(|| model.phases.last().cloned()).unwrap_or_default();
+        // The plan represents a phase: the screen is in the view's phase,
+        // following it where the view's phase changes under it, the surface
+        // picked let go with its edit held in the sitting.
+        if dialog.phase != view_phase {
+            room_surface_leave(&mut dialog);
+            dialog.phase = view_phase.clone();
             dialog.surface = None;
         }
+        let rooms_in_view = self.rooms_in_active_view(model, &dialog.phase);
+        let in_plan = rooms_in_view.is_some();
+        let rooms = rooms_in_view.unwrap_or_default();
+        // The room picked, where the view on screen still shows it. Switching
+        // view keeps the sitting and its edits; the room is simply not picked
+        // here until a view shows it again, and no other room is put in its
+        // place without a word.
+        let current = rooms.iter().find(|r| Some(r.id) == dialog.id).cloned();
+        let closed = current.as_ref().is_some_and(|r| r.boundary.is_some());
+        if !closed && dialog.surface.is_some() {
+            // Finishes need a closed boundary in the phase: the surface picked
+            // is let go, its edit held in the sitting, until the area is
+            // defined again in the Rooms column.
+            room_surface_leave(&mut dialog);
+            dialog.surface = None;
+        }
+        let surfaces = match &current {
+            Some(room) if closed => bimcraft_core::room_outline::room_surfaces(model, room.id, &dialog.phase),
+            _ => Vec::new(),
+        };
+        // Never larger than the screen: the old fixed 760 minimum and 1040
+        // default pushed Apply and Cancel off a smaller window, and the screen
+        // could not even be tested there.
+        let screen = ctx.content_rect().size();
+        let max_width = (screen.x - 32.0).max(320.0);
+        let max_height = (screen.y - 32.0).max(320.0);
+        let want_width = 1280.0 + if strong { typeprops::PRIORITY } else { 0.0 };
         egui::Window::new(t("Room Merge & Cut"))
             .id(UiId::unique("room-merge-cut-window"))
             .open(&mut open)
-            .default_width(1040.0 + if strong { typeprops::PRIORITY } else { 0.0 })
-            .min_width(760.0)
+            .default_size(vec2(want_width.min(max_width), 640.0_f32.min(max_height)))
+            .min_size(vec2(640.0_f32.min(max_width), 380.0_f32.min(max_height)))
+            .max_size(vec2(max_width, max_height))
+            .frame(crate::popup::studio_frame(ctx))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(t("Apply from phase"));
-                    let mut phase = dialog.phase.clone();
-                    egui::ComboBox::from_id_salt("room-merge-cut-phase").selected_text(phase.as_str()).show_ui(ui, |ui| {
-                        for candidate in &model.phases {
-                            ui.selectable_value(&mut phase, candidate.clone(), candidate);
-                        }
-                    });
-                    if phase != dialog.phase {
-                        room_surface_leave(&mut dialog);
-                        dialog.phase = phase;
-                        dialog.surface = None;
-                    }
-                    ui.label(
-                        RichText::new(t("Pick a room, then a surface. The room and the surface are marked in the view."))
-                            .small()
-                            .color(pal().muted),
-                    );
+                // The lettering and buttons of the Edit Instance Composition
+                // dialogs, which are modal and this window cannot be: it stays
+                // open while the perimeter is drawn in the view behind it.
+                ui.visuals_mut().widgets.inactive.weak_bg_fill = pal().surface;
+                ui.visuals_mut().selection.stroke.color = pal().accent_ink;
+                ui.spacing_mut().interact_size.y = 32.0;
+                ui.spacing_mut().button_padding = vec2(11.0, 6.0);
+                crate::style::dialog_scrollbars(ui);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(tf("View: {}", &[&view_title])).strong());
+                    ui.separator();
+                    ui.label(tf("Phase: {}", &[&dialog.phase]));
+                    ui.separator();
+                    ui.label(RichText::new(t("1 — Area and perimeter")).strong());
+                    ui.label(RichText::new("›").color(pal().muted));
+                    let finishes = RichText::new(t("2 — Finishes"));
+                    ui.label(if closed { finishes.strong() } else { finishes.color(pal().muted) })
+                        .on_hover_text(t("Finishes enable once the boundary closes in this phase: check the area in the Rooms column first."));
                 });
                 ui.separator();
-                ui.horizontal_top(|ui| {
-                    // The rooms and open areas.
-                    ui.vertical(|ui| {
-                        ui.set_width(190.0);
-                        ui.label(RichText::new(t("Rooms")).strong());
-                        ScrollArea::vertical().id_salt("room-merge-cut-rooms").max_height(430.0).show(ui, |ui| {
-                            if rooms.is_empty() {
-                                ui.label(t("No room stands in this phase. Place a room with the Room tool; delimit an open area with Room Separator and place a room in it."));
-                            }
-                            for (room, label, area) in &rooms {
-                                let text = match area {
-                                    Some(area) => format!("{label} — {area:.2} m²"),
-                                    None => format!("{label} — {}", t("no boundary")),
+                // The body scrolls above a footer that is always in sight: its
+                // height is what the window leaves once the footer is reserved,
+                // so shrinking the window shrinks the body, never the footer
+                // off the screen.
+                if !in_plan {
+                    // The view changed away from a floor plan with the screen
+                    // open: the columns disable with the reason, no room of
+                    // the project is listed, and the sitting — edits included
+                    // — is kept for the floor plan, or applied or cancelled
+                    // in the footer below.
+                    ui.label(
+                        RichText::new(tf(
+                            "{} is not a floor plan. Room Merge & Cut works in a floor plan: open the floor plan of the level whose rooms are to be finished. Nothing edited in this sitting is lost.",
+                            &[&view_title],
+                        ))
+                        .strong()
+                        .color(ui.visuals().error_fg_color),
+                    );
+                }
+                let body_height = (ui.available_height() - 84.0).max(120.0);
+                let column_height = (body_height - 30.0).max(80.0);
+                ui.add_enabled_ui(in_plan, |ui| {
+                ScrollArea::both()
+                    .id_salt("room-merge-cut-body")
+                    .max_height(body_height)
+                    .min_scrolled_height(body_height)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.horizontal_top(|ui| {
+                            // Rooms: the rooms and open areas of the view on
+                            // screen, and no others, with step 1 — the area and
+                            // its perimeter — under the list, in this column.
+                            ui.vertical(|ui| {
+                                ui.set_width(320.0);
+                                ui.label(RichText::new(t("Rooms")).strong());
+                                ui.label(RichText::new(tf("in {}", &[&view_title])).small().color(pal().muted));
+                                // The rooms of this view alone, in a combo as the
+                                // phase is picked: no long list of the project.
+                                let room_text = |room: &RoomInView| match &room.boundary {
+                                    Some(region) => {
+                                        let (area, unit) = model.area(region.area().max(0.0));
+                                        format!("{} — {area:.2} {unit}", room.label)
+                                    }
+                                    None => format!("{} — {}", room.label, t("no boundary")),
                                 };
-                                if ui.selectable_label(dialog.id == Some(*room), text).clicked() && dialog.id != Some(*room) {
-                                    room_surface_leave(&mut dialog);
-                                    dialog.id = Some(*room);
-                                    dialog.surface = None;
-                                }
-                            }
-                        });
-                    });
-                    ui.separator();
-                    let Some(id) = dialog.id else {
-                        ui.label(t("Place a room with the Room tool; delimit an open area with Room Separator and place a room in it."));
-                        return;
-                    };
-                    let surfaces = bimcraft_core::room_outline::room_surfaces(model, id, &dialog.phase);
-                    // The surfaces bounding the room picked.
-                    ui.vertical(|ui| {
-                        ui.set_width(270.0);
-                        ui.label(RichText::new(t("Surfaces")).strong());
-                        ScrollArea::vertical().id_salt("room-merge-cut-surfaces").max_height(430.0).show(ui, |ui| {
-                            if surfaces.is_empty() {
-                                ui.label(t(
-                                    "No boundary closes this room in this phase, so it has no surfaces here. A demolished room is demolished with its walls; place a new room in the renovation phase. Delimit an open area with Room Separator.",
-                                ));
-                            }
-                            let mut group = "";
-                            for surface in &surfaces {
-                                let heading = match surface.kind {
-                                    RoomSurfaceKind::Floor => "Floor",
-                                    RoomSurfaceKind::Ceiling => "Ceiling",
-                                    RoomSurfaceKind::Wall(_) => "Walls",
-                                    RoomSurfaceKind::Member(_) => "Beams and columns",
-                                };
-                                if heading != group {
-                                    group = heading;
-                                    ui.label(RichText::new(t(heading)).small().color(pal().muted));
-                                }
-                                let key = RoomSurfaceKey::of(surface);
-                                let mut label = room_surface_label(model, surface);
-                                if dialog.edits.iter().any(|edit| {
-                                    edit.room == id && edit.phase == dialog.phase && edit.key == key && edit.layers.is_some()
-                                }) || (dialog.surface.as_ref() == Some(&key) && dialog.own)
-                                {
-                                    label = tf("{} — own composition", &[&label]);
-                                }
-                                if surface.held {
-                                    label = tf("{} — held, no finish", &[&label]);
-                                }
-                                if ui.selectable_label(dialog.surface.as_ref() == Some(&key), label).clicked()
-                                    && dialog.surface.as_ref() != Some(&key)
-                                {
-                                    room_surface_leave(&mut dialog);
-                                    room_surface_enter(model, id, &dialog.phase.clone(), &key, &mut dialog);
-                                }
-                            }
-                        });
-                    });
-                    ui.separator();
-                    // The layers of the surface picked.
-                    ui.vertical(|ui| {
-                        if surfaces.is_empty() {
-                            return;
-                        }
-                        if dialog.surface.is_none()
-                            && let Some(first) = surfaces.first()
-                        {
-                            let key = RoomSurfaceKey::of(first);
-                            room_surface_enter(model, id, &dialog.phase.clone(), &key, &mut dialog);
-                        }
-                        if dialog.held {
-                            ui.label(
-                                RichText::new(t(
-                                    "This face is held against a wall or a floor in this phase and takes no finish here. Demolish what holds it and set the finish in the phase the face stands free.",
-                                ))
-                                .small()
-                                .color(pal().muted),
-                            );
-                        } else if dialog.own {
-                            ui.label(RichText::new(t("This surface has its own composition.")).small().color(pal().muted));
-                            if ui.button(t("Use the element's composition")).clicked() {
-                                dialog.own = false;
-                                dialog.layers = dialog.seed.clone();
-                            }
-                        } else {
-                            ui.label(RichText::new(t("This surface uses the element's composition.")).small().color(pal().muted));
-                            if ui.button(t("Give this surface its own composition")).clicked() {
-                                dialog.own = true;
-                            }
-                        }
-                        ui.separator();
-                        if dialog.layers.is_empty() {
-                            ui.label(t("No layers. Add a layer to define this surface's finish."));
-                        }
-                        let editable = dialog.own && !dialog.held;
-                        let mut remove = None;
-                        let mut move_up = None;
-                        let mut move_down = None;
-                        let last = dialog.layers.len().saturating_sub(1);
-                        let finish_only =
-                            matches!(dialog.surface.as_ref().map(|key| key.kind), Some(RoomSurfaceKind::Wall(_) | RoomSurfaceKind::Member(_)));
-                        ui.add_enabled_ui(editable, |ui| {
-                            ScrollArea::vertical().id_salt("room-merge-cut-layers").max_height(360.0).show(ui, |ui| {
-                                egui::Grid::new(("room-merge-cut-layers", id))
-                                    .num_columns(if strong { 7 } else { 6 })
-                                    .striped(true)
-                                    .spacing(vec2(8.0, 4.0))
-                                    .show(ui, |ui| {
-                                        let function = ui.label(RichText::new(t("Function")).color(pal().muted));
-                                        let material = ui.label(RichText::new(t("Material")).color(pal().muted));
-                                        if strong {
-                                            ui.label(RichText::new(t("Priority")).color(pal().muted));
+                                let picked_text = current.as_ref().map_or_else(|| t("Pick a room").to_string(), &room_text);
+                                let mut picked = dialog.id;
+                                egui::ComboBox::from_id_salt("room-merge-cut-room")
+                                    .selected_text(picked_text)
+                                    .width(ui.available_width())
+                                    .show_ui(ui, |ui| {
+                                        if rooms.is_empty() {
+                                            ui.label(tf(
+                                                "No room of this view stands in {}. Place a room with the Room tool in the view; delimit an open area with the Room Separator tool and place a room in it.",
+                                                &[&dialog.phase],
+                                            ));
                                         }
-                                        let thickness = ui.label(RichText::new(t("Thickness (mm)")).color(pal().muted));
-                                        ui.label(RichText::new(t("New")).color(pal().muted));
-                                        ui.label(RichText::new(t("Demolish")).color(pal().muted));
-                                        ui.label("");
-                                        ui.end_row();
-                                        for (index, layer) in dialog.layers.iter_mut().enumerate() {
-                                            let c = egui::ComboBox::from_id_salt(("room-merge-cut-function", id, index))
-                                                .selected_text(match layer.function {
-                                                    Function::Structure => t("Structure"),
-                                                    Function::Substrate => t("Substrate"),
-                                                    Function::Thermal => t("Thermal"),
-                                                    Function::Membrane => t("Membrane"),
-                                                    Function::Finish => t("Finish"),
-                                                })
-                                                .width(110.0)
-                                                .show_ui(ui, |ui| {
-                                                    for function in Function::ALL {
-                                                        if finish_only && function == Function::Structure {
-                                                            continue;
-                                                        }
-                                                        let label = match function {
-                                                            Function::Structure => t("Structure"),
-                                                            Function::Substrate => t("Substrate"),
-                                                            Function::Thermal => t("Thermal"),
-                                                            Function::Membrane => t("Membrane"),
-                                                            Function::Finish => t("Finish"),
-                                                        };
-                                                        ui.selectable_value(&mut layer.function, function, label);
-                                                    }
-                                                });
-                                            c.response.labelled_by(function.id);
-                                            let c = egui::ComboBox::from_id_salt(("room-merge-cut-material", id, index))
-                                                .selected_text(if layer.material.is_empty() { t("(none)") } else { layer.material.as_str() })
-                                                .width(150.0)
-                                                .show_ui(ui, |ui| {
-                                                    ui.selectable_value(&mut layer.material, String::new(), t("(none)"));
-                                                    for material in model.materials.keys() {
-                                                        ui.selectable_value(&mut layer.material, material.clone(), material);
-                                                    }
-                                                });
-                                            c.response.labelled_by(material.id);
-                                            if strong {
-                                                typeprops::priority_label(ui, model, &layer.material, bimcraft_core::priority::UNSET);
-                                            }
-                                            ui.add_sized(
-                                                [70.0, ui.spacing().interact_size.y],
-                                                egui::DragValue::new(&mut layer.thickness).speed(0.5).range(0.0..=5000.0),
-                                            )
-                                            .labelled_by(thickness.id);
-                                            let new = if layer.new {
-                                                RichText::new(t("New")).color(ui.visuals().error_fg_color).strong()
-                                            } else {
-                                                RichText::new(t("New")).color(pal().muted)
-                                            };
-                                            ui.push_id(("room-merge-cut-new", id, index), |ui| ui.checkbox(&mut layer.new, new))
-                                                .inner
-                                                .on_hover_text(t(
-                                                    "New in this phase: shown in red here, existing work from the next phase. A layer laid where none like it stood is new without the mark",
-                                                ));
-                                            let demolish = if layer.demolished {
-                                                RichText::new(t("Demolish")).color(ui.visuals().error_fg_color).strong()
-                                            } else {
-                                                RichText::new(t("Demolish")).color(pal().muted)
-                                            };
-                                            ui.push_id(("room-merge-cut-demolish", id, index), |ui| {
-                                                ui.checkbox(&mut layer.demolished, demolish)
-                                            })
-                                            .inner
-                                            .on_hover_text(t("Demolished in this phase: shown in red here, gone from the next phase"));
-                                            ui.horizontal(|ui| {
-                                                if ui.add_enabled(index > 0, egui::Button::new("↑").small()).on_hover_text(t("Move layer up")).clicked()
-                                                {
-                                                    move_up = Some(index);
-                                                }
-                                                if ui
-                                                    .add_enabled(index < last, egui::Button::new("↓").small())
-                                                    .on_hover_text(t("Move layer down"))
-                                                    .clicked()
-                                                {
-                                                    move_down = Some(index);
-                                                }
-                                                if ui.button(t("Remove")).clicked() {
-                                                    remove = Some(index);
-                                                }
-                                            });
-                                            ui.end_row();
+                                        for room in &rooms {
+                                            ui.selectable_value(&mut picked, Some(room.id), room_text(room));
                                         }
                                     });
+                                if picked != dialog.id
+                                    && let Some(room) = picked
+                                {
+                                    pending_room = Some(room);
+                                }
+                                ui.separator();
+                                    ui.label(RichText::new(t("Check the area and its perimeter")).strong());
+                                    if !in_plan {
+                                        ui.label(t(
+                                            "Open a floor plan: the area is checked in the floor plan, where the room is demarcated.",
+                                        ));
+                                        return;
+                                    }
+                                    match &current {
+                                        None => {
+                                            ui.label(t(
+                                                "Pick a room of this view above. A demolished room is demolished with its walls and keeps its original area; a new room is placed with the Room tool, inside limits the Room Separator tool drew, in the new construction — then it is picked here.",
+                                            ));
+                                        }
+                                        Some(room) => {
+                                            let status = match room.status {
+                                                bimcraft_core::phasing::Status::New => t("new in this phase"),
+                                                bimcraft_core::phasing::Status::Existing => t("existing in this phase"),
+                                                bimcraft_core::phasing::Status::Demolished => t("demolished in this phase"),
+                                                bimcraft_core::phasing::Status::Temporary => t("made and demolished in this phase"),
+                                            };
+                                            ui.label(tf("{} — {}, in {}", &[&room.label, status, &dialog.phase]));
+                                            match &room.boundary {
+                                                Some(region) => {
+                                                    let (area, unit) = model.area(region.area().max(0.0));
+                                                    let area = format!("{area:.2} {unit}");
+                                                    let perimeter = model.length(region.perimeter());
+                                                    ui.label(
+                                                        RichText::new(tf(
+                                                            "Boundary closed in {}: area {}, perimeter {}. It is demarcated in the view.",
+                                                            &[&dialog.phase, &area, &perimeter],
+                                                        ))
+                                                        .strong(),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(t(
+                                                            "To alter the perimeter, draw or move a Room Separator, or move a wall, in the view with its own tool: the room follows its limits, and the boundary is read again here as it changes.",
+                                                        ))
+                                                        .small()
+                                                        .color(pal().muted),
+                                                    );
+                                                }
+                                                None => {
+                                                    ui.label(
+                                                        RichText::new(tf("No boundary closes this room in {}.", &[&dialog.phase]))
+                                                            .strong()
+                                                            .color(ui.visuals().error_fg_color),
+                                                    );
+                                                    // Exactly what is missing, as far as it can be told:
+                                                    // another room already in the space, the room
+                                                    // demolished with its walls, or no closed loop
+                                                    // of walls and separators round its point.
+                                                    let occupying = rooms.iter().find(|other| {
+                                                        other.id != room.id
+                                                            && other
+                                                                .boundary
+                                                                .as_ref()
+                                                                .is_some_and(|region| {
+                                                                    bimcraft_core::model::region_holds(region, room.point)
+                                                                })
+                                                    });
+                                                    if let Some(other) = occupying {
+                                                        ui.label(tf(
+                                                            "{} already occupies this space in {}: two rooms cannot share one area. Move this room's point into its own area, or delimit its area with the Room Separator tool and place the room inside it with the Room tool, in the view.",
+                                                            &[&other.label, &dialog.phase],
+                                                        ));
+                                                    } else if matches!(
+                                                        room.status,
+                                                        bimcraft_core::phasing::Status::Demolished
+                                                            | bimcraft_core::phasing::Status::Temporary
+                                                    ) {
+                                                        ui.label(t(
+                                                            "The room is demolished in this phase, with its walls, and keeps its original area; nothing bounds it here. A new room is placed with the Room tool in the new construction, inside the limits standing there, and is then picked here.",
+                                                        ));
+                                                    } else {
+                                                        ui.label(tf(
+                                                            "No closed loop of walls or room separators standing in {} runs round the room's point. Close the perimeter in the view with the Room Separator tool, with no gap: from wall face to wall face, or from a wall to a separator, round the area wanted. A wall demolished in an earlier phase no longer bounds it, and a separator stopping short of the wall it meets leaves the loop open.",
+                                                            &[&dialog.phase],
+                                                        ));
+                                                    }
+                                                    ui.label(
+                                                        RichText::new(t(
+                                                            "Finishes stay disabled until the boundary closes in this phase.",
+                                                        ))
+                                                        .small()
+                                                        .color(pal().muted),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                if closed {
+                                    ui.label(
+                                        RichText::new(t("Boundary closed: pick a surface, then its finishing."))
+                                            .small()
+                                            .color(pal().muted),
+                                    );
+                                }
+                            });
+                            ui.separator();
+                            // Surface: what bounds the room picked, enabled
+                            // only with its boundary closed in the phase.
+                            ui.vertical(|ui| {
+                                ui.set_width(300.0);
+                                ui.label(RichText::new(t("Surface")).strong());
+                                match &current {
+                                    Some(room) if closed => {
+                                        let id = room.id;
+                                // A floor or ceiling in more than one element at the
+                                // room's limit — the bathroom in two slabs — is said
+                                // plainly, each part with its area and their total
+                                // against the room's, so which part is remodelled is
+                                // known before it is picked; the part picked lights
+                                // in the view.
+                                for (kind, template) in [
+                                    (
+                                        RoomSurfaceKind::Floor,
+                                        "This room's floor is in {} elements at the same level: {} — {} {} together, of the room's {} {}. Pick a part; the part picked lights in the view, and only that part is remodelled.",
+                                    ),
+                                    (
+                                        RoomSurfaceKind::Ceiling,
+                                        "This room's ceiling is in {} elements at the same level: {} — {} {} together, of the room's {} {}. Pick a part; the part picked lights in the view, and only that part is remodelled.",
+                                    ),
+                                ] {
+                                    let parts: Vec<&RoomSurface> = surfaces.iter().filter(|s| s.kind == kind).collect();
+                                    if parts.len() > 1 {
+                                        let total: f64 = parts.iter().map(|s| s.area).sum();
+                                        let (total, unit) = model.area(total);
+                                        let room_area = room.boundary.as_ref().map_or(0.0, |r| r.area().max(0.0));
+                                        let (room_area, _) = model.area(room_area);
+                                        let each: Vec<String> = parts
+                                            .iter()
+                                            .map(|s| {
+                                                let (area, unit) = model.area(s.area);
+                                                format!("#{} {area:.2} {unit}", s.element)
+                                            })
+                                            .collect();
+                                        ui.label(
+                                            RichText::new(tf(
+                                                template,
+                                                &[
+                                                    &parts.len().to_string(),
+                                                    &each.join(" + "),
+                                                    &format!("{total:.2}"),
+                                                    unit,
+                                                    &format!("{room_area:.2}"),
+                                                    unit,
+                                                ],
+                                            ))
+                                            .small()
+                                            .color(pal().muted),
+                                        );
+                                    }
+                                }
+                                ScrollArea::vertical()
+                                    .id_salt("room-merge-cut-surfaces")
+                                    .max_height(column_height)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        if surfaces.is_empty() {
+                                            ui.label(t(
+                                                "No surface bounds this room in this phase. Read its boundary in the Rooms column.",
+                                            ));
+                                        }
+                                        let mut group = "";
+                                        for surface in &surfaces {
+                                            let heading = match surface.kind {
+                                                RoomSurfaceKind::Floor => "Floor",
+                                                RoomSurfaceKind::Ceiling => "Ceiling",
+                                                RoomSurfaceKind::Wall(_) => "Walls",
+                                                RoomSurfaceKind::Member(_) => "Beams and columns",
+                                            };
+                                            if heading != group {
+                                                group = heading;
+                                                ui.label(RichText::new(t(heading)).small().color(pal().muted));
+                                            }
+                                            let key = RoomSurfaceKey::of(surface);
+                                            let mut label = room_surface_label(model, surface);
+                                            if dialog.edits.iter().any(|edit| {
+                                                edit.room == id && edit.phase == dialog.phase && edit.key == key && edit.layers.is_some()
+                                            }) || (dialog.surface.as_ref() == Some(&key) && dialog.own)
+                                            {
+                                                label = tf("{} — own composition", &[&label]);
+                                            }
+                                            if surface.held {
+                                                label = tf("{} — held, no finish", &[&label]);
+                                            }
+                                            if ui.selectable_label(dialog.surface.as_ref() == Some(&key), label).clicked()
+                                                && dialog.surface.as_ref() != Some(&key)
+                                            {
+                                                room_surface_leave(&mut dialog);
+                                                room_surface_enter(model, id, &dialog.phase.clone(), &key, &mut dialog);
+                                            }
+                                        }
+                                    });
+                                    }
+                                    _ => {
+                                        ui.label(
+                                            RichText::new(t(
+                                                "No surface yet: check the area in the Rooms column first. Once the boundary closes in this phase, the floor, ceiling, wall faces and beam and column sides bounding the room are picked here, each lit in the view as it is picked.",
+                                            ))
+                                            .small()
+                                            .color(pal().muted),
+                                        );
+                                    }
+                                }
+                            });
+                            ui.separator();
+                            // Finishing: the layers of the surface picked.
+                            ui.vertical(|ui| {
+                                ui.set_width((ui.available_width() - 16.0).max(480.0));
+                                ui.label(RichText::new(t("Finishing")).strong());
+                                match &current {
+                                    Some(room) if closed => {
+                                        let id = room.id;
+                                if surfaces.is_empty() {
+                                    return;
+                                }
+                                if dialog.surface.as_ref().is_some_and(|key| {
+                                    !surfaces.iter().any(|surface| RoomSurfaceKey::of(surface) == *key)
+                                }) {
+                                    // The surface picked is no longer one of this room's
+                                    // in this phase — a limit moved under it. Its edit
+                                    // is held in the sitting; another surface is picked
+                                    // below instead of editing a surface that is gone.
+                                    room_surface_leave(&mut dialog);
+                                    dialog.surface = None;
+                                }
+                                if dialog.surface.is_none()
+                                    && let Some(first) = surfaces.first()
+                                {
+                                    let key = RoomSurfaceKey::of(first);
+                                    room_surface_enter(model, id, &dialog.phase.clone(), &key, &mut dialog);
+                                }
+                                if dialog.held {
+                                    ui.label(
+                                        RichText::new(t(
+                                            "This face is held against a wall or a floor in this phase and takes no finish here. Demolish what holds it and set the finish in the phase the face stands free.",
+                                        ))
+                                        .small()
+                                        .color(pal().muted),
+                                    );
+                                } else if dialog.own {
+                                    ui.label(RichText::new(t("This surface has its own composition.")).small().color(pal().muted));
+                                    if ui.button(t("Use the element's composition")).clicked() {
+                                        dialog.own = false;
+                                        dialog.layers = dialog.seed.clone();
+                                    }
+                                } else {
+                                    ui.label(
+                                        RichText::new(t("This surface uses the element's composition.")).small().color(pal().muted),
+                                    );
+                                    if ui.button(t("Give this surface its own composition")).clicked() {
+                                        dialog.own = true;
+                                    }
+                                }
+                                ui.separator();
+                                if dialog.layers.is_empty() {
+                                    ui.label(t("No layers. Add a layer to define this surface's finish."));
+                                }
+                                let editable = dialog.own && !dialog.held;
+                                let mut remove = None;
+                                let mut move_up = None;
+                                let mut move_down = None;
+                                let last = dialog.layers.len().saturating_sub(1);
+                                let finish_only = matches!(
+                                    dialog.surface.as_ref().map(|key| key.kind),
+                                    Some(RoomSurfaceKind::Wall(_) | RoomSurfaceKind::Member(_))
+                                );
+                                ui.add_enabled_ui(editable, |ui| {
+                                    ScrollArea::vertical()
+                                        .id_salt("room-merge-cut-layers")
+                                        .max_height((column_height - 90.0).max(80.0))
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            egui::Grid::new(("room-merge-cut-layers", id))
+                                                .num_columns(if strong { 7 } else { 6 })
+                                                .striped(true)
+                                                .spacing(vec2(8.0, 4.0))
+                                                .show(ui, |ui| {
+                                                    let function = ui.label(RichText::new(t("Function")).color(pal().muted));
+                                                    let material = ui.label(RichText::new(t("Material")).color(pal().muted));
+                                                    if strong {
+                                                        ui.label(RichText::new(t("Priority")).color(pal().muted));
+                                                    }
+                                                    let thickness = ui.label(RichText::new(t("Thickness (mm)")).color(pal().muted));
+                                                    ui.label(RichText::new(t("New")).color(pal().muted));
+                                                    ui.label(RichText::new(t("Demolish")).color(pal().muted));
+                                                    ui.label("");
+                                                    ui.end_row();
+                                                    for (index, layer) in dialog.layers.iter_mut().enumerate() {
+                                                        let c = egui::ComboBox::from_id_salt(("room-merge-cut-function", id, index))
+                                                            .selected_text(match layer.function {
+                                                                Function::Structure => t("Structure"),
+                                                                Function::Substrate => t("Substrate"),
+                                                                Function::Thermal => t("Thermal"),
+                                                                Function::Membrane => t("Membrane"),
+                                                                Function::Finish => t("Finish"),
+                                                            })
+                                                            .width(110.0)
+                                                            .show_ui(ui, |ui| {
+                                                                for function in Function::ALL {
+                                                                    if finish_only && function == Function::Structure {
+                                                                        continue;
+                                                                    }
+                                                                    let label = match function {
+                                                                        Function::Structure => t("Structure"),
+                                                                        Function::Substrate => t("Substrate"),
+                                                                        Function::Thermal => t("Thermal"),
+                                                                        Function::Membrane => t("Membrane"),
+                                                                        Function::Finish => t("Finish"),
+                                                                    };
+                                                                    ui.selectable_value(&mut layer.function, function, label);
+                                                                }
+                                                            });
+                                                        c.response.labelled_by(function.id);
+                                                        let c = egui::ComboBox::from_id_salt(("room-merge-cut-material", id, index))
+                                                            .selected_text(
+                                                                if layer.material.is_empty() { t("(none)") } else { layer.material.as_str() },
+                                                            )
+                                                            .width(150.0)
+                                                            .show_ui(ui, |ui| {
+                                                                ui.selectable_value(&mut layer.material, String::new(), t("(none)"));
+                                                                for material in model.materials.keys() {
+                                                                    ui.selectable_value(&mut layer.material, material.clone(), material);
+                                                                }
+                                                            });
+                                                        c.response.labelled_by(material.id);
+                                                        if strong {
+                                                            typeprops::priority_label(ui, model, &layer.material, bimcraft_core::priority::UNSET);
+                                                        }
+                                                        ui.add_sized(
+                                                            [70.0, ui.spacing().interact_size.y],
+                                                            egui::DragValue::new(&mut layer.thickness).speed(0.5).range(0.0..=5000.0),
+                                                        )
+                                                        .labelled_by(thickness.id);
+                                                        let new = if layer.new {
+                                                            RichText::new(t("New")).color(ui.visuals().error_fg_color).strong()
+                                                        } else {
+                                                            RichText::new(t("New")).color(pal().muted)
+                                                        };
+                                                        ui.push_id(("room-merge-cut-new", id, index), |ui| ui.checkbox(&mut layer.new, new))
+                                                            .inner
+                                                            .on_hover_text(t(
+                                                                "New in this phase: shown in red here, existing work from the next phase. A layer laid where none like it stood is new without the mark",
+                                                            ));
+                                                        let demolish = if layer.demolished {
+                                                            RichText::new(t("Demolish")).color(ui.visuals().error_fg_color).strong()
+                                                        } else {
+                                                            RichText::new(t("Demolish")).color(pal().muted)
+                                                        };
+                                                        ui.push_id(("room-merge-cut-demolish", id, index), |ui| {
+                                                            ui.checkbox(&mut layer.demolished, demolish)
+                                                        })
+                                                        .inner
+                                                        .on_hover_text(t(
+                                                            "Demolished in this phase: shown in red here, gone from the next phase",
+                                                        ));
+                                                        ui.horizontal(|ui| {
+                                                            if ui
+                                                                .add_enabled(index > 0, egui::Button::new("↑").small())
+                                                                .on_hover_text(t("Move layer up"))
+                                                                .clicked()
+                                                            {
+                                                                move_up = Some(index);
+                                                            }
+                                                            if ui
+                                                                .add_enabled(index < last, egui::Button::new("↓").small())
+                                                                .on_hover_text(t("Move layer down"))
+                                                                .clicked()
+                                                            {
+                                                                move_down = Some(index);
+                                                            }
+                                                            if ui.button(t("Remove")).clicked() {
+                                                                remove = Some(index);
+                                                            }
+                                                        });
+                                                        ui.end_row();
+                                                    }
+                                                });
+                                        });
+                                });
+                                if (remove.is_some() || move_up.is_some() || move_down.is_some())
+                                    && composition_act_once(ui.ctx(), "room-merge-cut-acted", id)
+                                {
+                                    if let Some(index) = remove.filter(|i| *i < dialog.layers.len()) {
+                                        dialog.layers.remove(index);
+                                    }
+                                    if let Some(index) = move_up.filter(|i| *i > 0 && *i < dialog.layers.len()) {
+                                        dialog.layers.swap(index, index - 1);
+                                    }
+                                    if let Some(index) = move_down.filter(|i| *i + 1 < dialog.layers.len()) {
+                                        dialog.layers.swap(index, index + 1);
+                                    }
+                                }
+                                if ui.add_enabled(editable, egui::Button::new(t("Add Layer"))).clicked()
+                                    && composition_act_once(ui.ctx(), "room-merge-cut-acted", id)
+                                {
+                                    if dialog.layers.is_empty() && !finish_only {
+                                        let thickness = match dialog.surface.as_ref().and_then(|key| model.elements.get(key.element)) {
+                                            Some(Element::Floor(floor)) => {
+                                                model.types.floor.get(&floor.type_name).map_or(200.0, |ty| ty.thickness)
+                                            }
+                                            Some(Element::Ceiling(ceiling)) => {
+                                                model.types.ceiling.get(&ceiling.type_name).map_or(200.0, |ty| ty.thickness)
+                                            }
+                                            _ => 200.0,
+                                        };
+                                        dialog.layers.push(Layer {
+                                            function: Function::Structure,
+                                            material: String::new(),
+                                            thickness,
+                                            ..Default::default()
+                                        });
+                                    } else {
+                                        let material =
+                                            model.materials.keys().next().cloned().unwrap_or_else(|| "New Material".into());
+                                        dialog.layers
+                                            .push(Layer { function: Function::Finish, material, thickness: 10.0, ..Default::default() });
+                                    }
+                                }
+                                    }
+                                    _ => {
+                                        ui.label(
+                                            RichText::new(t(
+                                                "Nothing to finish yet: the finishing of a surface is configured here once the boundary closes and a surface is picked.",
+                                            ))
+                                            .small()
+                                            .color(pal().muted),
+                                        );
+                                    }
+                                }
                             });
                         });
-                        if (remove.is_some() || move_up.is_some() || move_down.is_some())
-                            && composition_act_once(ui.ctx(), "room-merge-cut-acted", id)
-                        {
-                            if let Some(index) = remove.filter(|i| *i < dialog.layers.len()) {
-                                dialog.layers.remove(index);
-                            }
-                            if let Some(index) = move_up.filter(|i| *i > 0 && *i < dialog.layers.len()) {
-                                dialog.layers.swap(index, index - 1);
-                            }
-                            if let Some(index) = move_down.filter(|i| *i + 1 < dialog.layers.len()) {
-                                dialog.layers.swap(index, index + 1);
-                            }
-                        }
-                        if ui.add_enabled(editable, egui::Button::new(t("Add Layer"))).clicked()
-                            && composition_act_once(ui.ctx(), "room-merge-cut-acted", id)
-                        {
-                            if dialog.layers.is_empty() && !finish_only {
-                                let thickness = match dialog.surface.as_ref().and_then(|key| model.elements.get(key.element)) {
-                                    Some(Element::Floor(floor)) => {
-                                        model.types.floor.get(&floor.type_name).map_or(200.0, |ty| ty.thickness)
-                                    }
-                                    Some(Element::Ceiling(ceiling)) => {
-                                        model.types.ceiling.get(&ceiling.type_name).map_or(200.0, |ty| ty.thickness)
-                                    }
-                                    _ => 200.0,
-                                };
-                                dialog.layers.push(Layer {
-                                    function: Function::Structure,
-                                    material: String::new(),
-                                    thickness,
-                                    ..Default::default()
-                                });
-                            } else {
-                                let material = model.materials.keys().next().cloned().unwrap_or_else(|| "New Material".into());
-                                dialog.layers.push(Layer { function: Function::Finish, material, thickness: 10.0, ..Default::default() });
-                            }
-                        }
                     });
                 });
-                ui.separator();
-                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                    cancel = ui.button(t("Cancel")).clicked();
-                    apply = ui.add(crate::popup::primary(t("Apply"))).clicked();
+                crate::popup::footer(ui, |ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                        cancel = ui.button(t("Cancel")).clicked();
+                        apply = ui.add(crate::popup::primary(t("Apply"))).clicked();
+                    });
                 });
             });
         if !open {
             cancel = true;
+        }
+        if let Some(room) = pending_room {
+            room_surface_leave(&mut dialog);
+            dialog.id = Some(room);
+            dialog.surface = None;
         }
         if apply {
             room_surface_leave(&mut dialog);

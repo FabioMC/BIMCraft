@@ -6440,6 +6440,20 @@ impl BimApp {
         }
     }
 
+    /// Whether the view on screen is a floor plan: a plan of a level, not a
+    /// ceiling plan, an area plan, a section, a 3D view or a schedule. Room
+    /// Merge & Cut works only there — the perimeter is defined in the floor
+    /// plan, demarcated there — so its button is disabled elsewhere.
+    pub(crate) fn in_floor_plan(&self) -> bool {
+        match self.sheet {
+            Sheet::Plan(key) => {
+                let model = &self.session.model;
+                model.plan_level(key).is_some() && model.plan_view(key).is_none_or(|view| view.area_set.is_none())
+            }
+            _ => false,
+        }
+    }
+
     /// Escape: dismiss the error, drop the chain being drawn, else leave the tool, else clear the
     /// selection.
     fn escape(&mut self) {
@@ -8773,19 +8787,29 @@ impl BimApp {
             if big_button(ui, Icon::RoomSeparator, msg!("Room Separator"), matches!(self.tool, Tool::RoomSeparator(_)), tip).clicked() {
                 self.set_tool(Tool::RoomSeparator(None));
             }
-            // The room instance: selecting a room opens its configuration — the
-            // floor, ceiling, wall faces and beam and column sides that bound it,
-            // finishes by phase in one sitting, instead of entering every element.
-            // An open area is delimited with Room Separator and a room placed in it.
+            // The room instance, in a floor plan alone and in the view's own
+            // phase: no room is created here — a demolished room keeps its
+            // original area, a new room is placed with the Room tool inside
+            // limits the Room Separator tool drew, and only then does this
+            // screen list the faces bounding it, to unify the new area's
+            // finishing by the room's perimeter.
             let room_subject = match self.selection.as_slice() {
                 [id] if matches!(self.session.model.elements.get(*id), Some(Element::Room(_))) => Some(*id),
                 _ => None,
             };
             let tip = msg!(
-                "Room Merge & Cut: one screen for the finishes of every room and open area by phase — floor, ceiling, wall faces and beam and column sides — cut and united as the rooms' limits move. Delimit an open area with Room Separator and place a room in it"
+                "Room Merge & Cut, in a floor plan and its phase: the rooms of the view on screen, in three columns — Rooms, Surface, Finishing. First check the area and its perimeter, then unify the finishing of the faces bounding the room: floor, ceiling, wall faces and beam and column sides, cut and united as the rooms' limits move"
             );
-            if big_button(ui, Icon::RoomMergeCut, msg!("Room Merge & Cut"), false, tip).clicked() {
-                self.open_room_merge_cut(ui.ctx(), room_subject);
+            let in_floor_plan = self.in_floor_plan();
+            let merge_cut = ui.add_enabled_ui(in_floor_plan, |ui| big_button(ui, Icon::RoomMergeCut, msg!("Room Merge & Cut"), false, tip));
+            if in_floor_plan {
+                if merge_cut.inner.clicked() {
+                    self.open_room_merge_cut(ui.ctx(), room_subject);
+                }
+            } else {
+                merge_cut.inner.on_disabled_hover_text(msg!(
+                    "Room Merge & Cut works in a floor plan: open the floor plan of the level whose rooms are to be finished"
+                ));
             }
             if !on_area_plan {
                 self.area_plan_button(ui);

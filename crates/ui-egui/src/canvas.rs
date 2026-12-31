@@ -5037,9 +5037,19 @@ impl BimApp {
             {
                 lit_rooms.push(id);
             }
-            let phase = self.graphics_now().phase.filter(|phase| model.phases.contains(phase)).or_else(|| model.phases.last().cloned());
-            if let Some(phase) = phase {
+            let view_phase =
+                self.graphics_now().phase.filter(|phase| model.phases.contains(phase)).or_else(|| model.phases.last().cloned());
+            if let Some(view_phase) = view_phase {
                 for id in lit_rooms {
+                    // The room being configured is demarcated in the phase the
+                    // screen is reading its boundary in, which may not be the
+                    // view's: the area seen must be the area whose area and
+                    // perimeter the Rooms column reports. A merely selected room is
+                    // demarcated in the view's phase, as it stands there.
+                    let phase = match &self.room_finishes_dialog {
+                        Some(dialog) if dialog.id == Some(id) && model.phases.contains(&dialog.phase) => dialog.phase.clone(),
+                        _ => view_phase.clone(),
+                    };
                     let Some(region) = bimcraft_core::room_outline::room_boundary(&model, id, &phase) else { continue };
                     let fill = canvas_pal().accent.gamma_multiply(0.18);
                     // Filled less its holes (a column standing in it), outlined whole.
@@ -5066,9 +5076,16 @@ impl BimApp {
                 }
             }
         }
-        // The surface picked in Room Merge & Cut, lit in the view: a floor or
-        // ceiling region filled stronger, a wall stretch's face a thick line
-        // along it, a member side marked as its own dialog marks it.
+        // The surface picked in Room Merge & Cut's Surface column, lit in the
+        // view: a floor or ceiling region filled stronger, a wall stretch's
+        // face a thick line along it, a member side marked as its own dialog
+        // marks it. A floor or ceiling lights from the division as calculated
+        // in the phase, not only from a snapshot already written: before Apply
+        // there may be no snapshot naming the room, and lighting only that left
+        // the floor dark while the designer chose between slabs overlapping
+        // the room in plan — only the part just written lit afterwards, as a
+        // tear in the floor. Until the boundary closes no surface is picked,
+        // and the room's boundary alone is demarcated above.
         if let Some(dialog) = &self.room_finishes_dialog
             && let (Some(room), Some(key)) = (dialog.id, &dialog.surface)
             && let Some(element) = model.elements.get(key.element)
@@ -5077,23 +5094,21 @@ impl BimApp {
             let accent = canvas_pal().accent;
             match key.kind {
                 RoomSurfaceKind::Floor | RoomSurfaceKind::Ceiling => {
-                    let guid = model.guid(room);
-                    if let Some(regions) = bimcraft_core::room_outline::regions_at(&model, element, Some(&dialog.phase)) {
-                        for region in regions.iter().filter(|r| r.room == Some(guid) && r.span.is_none()) {
-                            let mut mesh = Mesh::default();
-                            for ring in bimcraft_core::room_outline::region_pieces(region) {
-                                let first = mesh.vertices.len() as u32;
-                                for q in &ring {
-                                    mesh.colored_vertex(pos(rect.min, view.px(*q)), accent.gamma_multiply(0.35));
-                                }
-                                for [a, b, c] in geom::triangulate(&ring) {
-                                    mesh.add_triangle(first + a as u32, first + b as u32, first + c as u32);
-                                }
+                    let regions = bimcraft_core::room_outline::surface_regions(&model, key.element, room, &dialog.phase);
+                    for region in &regions {
+                        let mut mesh = Mesh::default();
+                        for ring in bimcraft_core::room_outline::region_pieces(region) {
+                            let first = mesh.vertices.len() as u32;
+                            for q in &ring {
+                                mesh.colored_vertex(pos(rect.min, view.px(*q)), accent.gamma_multiply(0.35));
                             }
-                            p.add(Shape::mesh(mesh));
-                            let pts: Vec<Pos2> = region.boundary.iter().map(|q| pos(rect.min, view.px(*q))).collect();
-                            p.add(Shape::closed_line(pts, Stroke::new(3.5, accent)));
+                            for [a, b, c] in geom::triangulate(&ring) {
+                                mesh.add_triangle(first + a as u32, first + b as u32, first + c as u32);
+                            }
                         }
+                        p.add(Shape::mesh(mesh));
+                        let pts: Vec<Pos2> = region.boundary.iter().map(|q| pos(rect.min, view.px(*q))).collect();
+                        p.add(Shape::closed_line(pts, Stroke::new(3.5, accent)));
                     }
                 }
                 RoomSurfaceKind::Wall(face) => {

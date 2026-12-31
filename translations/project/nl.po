@@ -425,8 +425,8 @@ msgid "Copper"
 msgstr "Koper"
 
 #: crates/core/src/commands.rs:5394
-#: crates/core/src/commands.rs:31845
-#: crates/core/src/commands.rs:32094
+#: crates/core/src/commands.rs:31848
+#: crates/core/src/commands.rs:32097
 msgid "Copy"
 msgstr "Kopie"
 
@@ -548,7 +548,7 @@ msgstr ""
 msgid "Department"
 msgstr ""
 
-#: crates/core/src/commands.rs:31889
+#: crates/core/src/commands.rs:31892
 msgid "Dependent"
 msgstr "Afhankelijk"
 
@@ -575,7 +575,7 @@ msgid "Desk"
 msgstr "Bureau"
 
 #: crates/core/src/commands/rebar_detail.rs:163
-#: crates/core/src/commands.rs:31481
+#: crates/core/src/commands.rs:31484
 msgid "Detail"
 msgstr "Detail"
 
@@ -624,7 +624,7 @@ msgstr "Verdeelinrichting"
 msgid "Distribution System"
 msgstr "Verdeelsysteem"
 
-#: crates/core/src/commands.rs:26155
+#: crates/core/src/commands.rs:26158
 #: crates/core/src/table.rs:1207
 #: crates/core/src/tag_types.rs:906
 msgid "Door"
@@ -662,7 +662,7 @@ msgstr "Dubbele draaideur"
 msgid "Down Conductor"
 msgstr "Afleiding"
 
-#: crates/core/src/commands.rs:31552
+#: crates/core/src/commands.rs:31555
 msgid "Drafting"
 msgstr ""
 
@@ -714,9 +714,9 @@ msgstr "Elektrische verlichting"
 msgid "Electrical Power"
 msgstr "Elektrische voeding"
 
-#: crates/core/src/commands.rs:31189
-#: crates/core/src/commands.rs:31221
-#: crates/core/src/commands.rs:40198
+#: crates/core/src/commands.rs:31192
+#: crates/core/src/commands.rs:31224
+#: crates/core/src/commands.rs:40201
 #: crates/core/src/schedule/lists.rs:23
 #: crates/core/src/site/colours.rs:51
 msgid "Elevation"
@@ -898,14 +898,14 @@ msgstr "Glas"
 msgid "Grade"
 msgstr ""
 
-#: crates/core/src/commands.rs:26019
-#: crates/core/src/commands.rs:26044
+#: crates/core/src/commands.rs:26022
 #: crates/core/src/commands.rs:26047
+#: crates/core/src/commands.rs:26050
 #: crates/core/src/table.rs:584
 msgid "Graphic"
 msgstr ""
 
-#: crates/core/src/commands.rs:26156
+#: crates/core/src/commands.rs:26159
 msgid "Graphic Schedule"
 msgstr ""
 
@@ -1283,7 +1283,7 @@ msgstr "Merkteken"
 msgid "Masking"
 msgstr "Maskering"
 
-#: crates/core/src/commands.rs:22132
+#: crates/core/src/commands.rs:22135
 #: crates/core/src/schedule.rs:2070
 #: crates/core/src/schedule.rs:2144
 #: crates/core/src/tag_types.rs:933
@@ -1345,7 +1345,7 @@ msgid "Membrane"
 msgstr "Membraan"
 
 #: crates/core/src/commands.rs:9048
-#: crates/core/src/commands.rs:37327
+#: crates/core/src/commands.rs:37330
 #: crates/core/src/curtain.rs:336
 #: crates/core/src/family.rs:5737
 #: crates/core/src/model.rs:14172
@@ -1951,7 +1951,7 @@ msgid "Roof: Gutter"
 msgstr ""
 
 #: crates/core/src/commands/osm_plans.rs:251
-#: crates/core/src/commands.rs:23801
+#: crates/core/src/commands.rs:23804
 #: crates/core/src/rooms/unplaced.rs:90
 #: crates/core/src/schedule/belongs.rs:37
 #: crates/core/src/tag_types.rs:908
@@ -2086,9 +2086,9 @@ msgstr "Dekvloer"
 msgid "Seat Height"
 msgstr "Zithoogte"
 
-#: crates/core/src/commands.rs:31023
-#: crates/core/src/commands.rs:31067
-#: crates/core/src/commands.rs:40197
+#: crates/core/src/commands.rs:31026
+#: crates/core/src/commands.rs:31070
+#: crates/core/src/commands.rs:40200
 #: crates/core/src/schedule/lists.rs:22
 #: crates/core/src/schedule.rs:2039
 #: crates/core/src/schedule.rs:2067
@@ -2556,7 +2556,7 @@ msgstr ""
 msgid "Unit Width"
 msgstr ""
 
-#: crates/core/src/commands.rs:32514
+#: crates/core/src/commands.rs:32517
 msgid "Unnamed"
 msgstr "Naamloos"
 
@@ -2783,7 +2783,7 @@ msgstr "Breedte"
 msgid "Width 2"
 msgstr ""
 
-#: crates/core/src/commands.rs:26155
+#: crates/core/src/commands.rs:26158
 #: crates/core/src/table.rs:1207
 #: crates/core/src/tag_types.rs:907
 msgid "Window"

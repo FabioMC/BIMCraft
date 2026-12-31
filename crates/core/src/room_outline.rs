@@ -501,6 +501,28 @@ fn rooms_in_phase(m: &Model, level: Guid, at: usize) -> RoomsInPhase {
                     .filter_map(|&(c, d)| geom::crossing(end, end + way * reach, c, d).map(|t| t * reach))
                     .filter(|d| *d > TOL)
                     .min_by(f64::total_cmp);
+                // No segment crossed: the end may still have been drawn to a
+                // limit whose segment stops short of this line — the yard's
+                // separator ending 155 mm south of the horizontal separator
+                // whose own end stops 105 mm west of it, each drawn to the
+                // other and neither crossing it. The room plan closes that
+                // corner; here the two areas stayed one face, the later room
+                // redundant, and the floor's old total region stood. Run the
+                // end on to that limit's line where the meeting point is near
+                // the segment's end — drawn to it, offset by the snap — and
+                // no further: a limit far past its end is an opening, not a
+                // corner stopping short.
+                let hit = hit.or_else(|| {
+                    wall_edges
+                        .iter()
+                        .chain(separators.iter())
+                        .filter_map(|&(c, d)| {
+                            let meet = geom::line_intersection(end, end + way, c, d)?;
+                            let along = (meet - end).dot(way);
+                            (along > TOL && along <= reach && geom::dist_to_segment(meet, c, d) <= 300.0).then_some(along)
+                        })
+                        .min_by(f64::total_cmp)
+                });
                 match hit {
                     // Just into the wall it meets, so the face closes at its face.
                     Some(d) => end + way * (d + 10.0),
@@ -1234,18 +1256,34 @@ impl RoomSurfaceKind {
     }
 }
 
+/// How far a floor's top may lie from a room's base, or a ceiling's underside from
+/// its top, and still be the surface facing that room, mm. A finish build-up moves
+/// the face it stands on — ceramic laid over wood raises a floor's top by its
+/// thickness, a lining lowers a ceiling's underside, demolishing either moves it
+/// back — and a room's top is by convention 300 mm under the level above, with the
+/// ceiling's underside below that, so the face is never exactly at the room's limit.
+/// A floor or ceiling of another storey is a storey's height away, far past this:
+/// the basement slab under a bathroom and the slab over it overlap the bathroom in
+/// plan, but neither faces it, and listing them left the designer three floors to
+/// guess between for one small room.
+const SURFACE_AT_ROOM_LIMIT: f64 = 300.0;
+
 /// One surface of a room in one phase, as the room's own configuration lists it: the
 /// element that carries it, which surface of it faces the room, the layers it stands
 /// with there (a floor's or ceiling's region build-up, a wall face's finish layers, a
 /// member side's stack), whether those layers are its own or the element's, and whether
 /// a member face is held against a wall or floor and takes no finish in this phase. A
 /// wall stretch says where along the wall it runs, so two stretches of one wall facing
-/// the room are two surfaces.
+/// the room are two surfaces. `area` is what the surface covers in the room, mm²: a
+/// floor's or ceiling's region in it, so the surface can be named by its type, its
+/// level and that area instead of by an id alone; 0 where the surface is a wall
+/// stretch or a member side, which the span and the side already say.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RoomSurface {
     pub element: Id,
     pub kind: RoomSurfaceKind,
     pub span: Option<[f64; 2]>,
+    pub area: f64,
     pub layers: Vec<Layer>,
     pub own: bool,
     pub held: bool,
@@ -1287,6 +1325,22 @@ fn division_for_room(m: &Model, e: &Element, id: Id, phase: &str, guid: Guid) ->
     }
 }
 
+/// The regions of floor or ceiling `element` that are room `room_id`'s in `phase`,
+/// from the division as it stands calculated there — a snapshot naming the room
+/// where one is written, else the division as it would be cut now. What lighting
+/// the surface picked in Room Merge & Cut draws: reading only a written snapshot
+/// left a floor dark until Apply, so the designer chose between slabs overlapping
+/// the room in plan by eye, and only the part just written lit afterwards, as a
+/// tear in the floor. Looking writes nothing.
+pub fn surface_regions(m: &Model, element: Id, room_id: Id, phase: &str) -> Vec<OutlineRegion> {
+    let Some(e) = m.elements.get(element) else { return Vec::new() };
+    if !matches!(e, Element::Floor(_) | Element::Ceiling(_)) || refusal(m, e).is_some() {
+        return Vec::new();
+    }
+    let Some(guid) = m.elements.guid(room_id) else { return Vec::new() };
+    division_for_room(m, e, element, phase, guid).into_iter().filter(|region| region.room == Some(guid) && region.span.is_none()).collect()
+}
+
 /// The surfaces of room `room_id` in `phase`: the floor and ceiling regions under and
 /// over it, each wall stretch face bounding it, and each beam or column side facing it,
 /// all cut at the finished faces standing in that phase. This is the room instance the
@@ -1317,6 +1371,23 @@ pub fn room_surfaces(m: &Model, room_id: Id, phase: &str) -> Vec<RoomSurface> {
                 if refusal(m, e).is_some() {
                     continue;
                 }
+                // Only the slab whose face is at this room's limit in this phase: a
+                // floor's top at its base, a ceiling's underside at its top, within
+                // `SURFACE_AT_ROOM_LIMIT`. Every floor and ceiling in the project was
+                // scanned before, so a slab of the storey below or above that
+                // overlaps the room in plan — its division naming the room where the
+                // levels coincide, or a snapshot naming it still — stood in the list
+                // beside the room's own floor, with nothing to tell them apart.
+                let faces_room = match e {
+                    Element::Floor(f) => (m.floor_top_at(f, Some(phase)).z - base).abs() <= SURFACE_AT_ROOM_LIMIT,
+                    Element::Ceiling(c) => {
+                        (m.elevation(c.level) + m.ceiling_bottom_offset_at(c, Some(phase)) - top).abs() <= SURFACE_AT_ROOM_LIMIT
+                    }
+                    _ => false,
+                };
+                if !faces_room {
+                    continue;
+                }
                 let regions = division_for_room(m, e, *id, phase, guid);
                 for region in &regions {
                     if region.room != Some(guid) {
@@ -1328,6 +1399,7 @@ pub fn room_surfaces(m: &Model, room_id: Id, phase: &str) -> Vec<RoomSurface> {
                         element: *id,
                         kind: if matches!(e, Element::Floor(_)) { RoomSurfaceKind::Floor } else { RoomSurfaceKind::Ceiling },
                         span: None,
+                        area: region.area().max(0.0),
                         layers,
                         own,
                         held: false,
@@ -1351,6 +1423,7 @@ pub fn room_surfaces(m: &Model, room_id: Id, phase: &str) -> Vec<RoomSurface> {
                             element: *id,
                             kind: RoomSurfaceKind::Wall(face),
                             span: region.span,
+                            area: 0.0,
                             layers,
                             own,
                             held: false,
@@ -1387,6 +1460,7 @@ pub fn room_surfaces(m: &Model, room_id: Id, phase: &str) -> Vec<RoomSurface> {
                         element: *id,
                         kind: RoomSurfaceKind::Member(side),
                         span: None,
+                        area: 0.0,
                         layers: m.member_layers_at(e, Some(phase), side).into_owned(),
                         own: crate::model::MemberComposition::snapshot_at(m.member_compositions(e), &m.phases, phase)
                             .is_some_and(|c| c.sides.iter().any(|s| s.side == side)),

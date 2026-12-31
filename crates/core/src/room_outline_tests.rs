@@ -790,6 +790,148 @@ fn a_rooms_surfaces_are_its_floor_ceiling_walls_and_members_and_looking_writes_n
 }
 
 #[test]
+fn only_the_slab_at_the_rooms_own_limit_is_its_floor_or_ceiling() {
+    // The bathroom as tested: slabs of the storeys below and above overlap it in
+    // plan, and every one of them was listed as its floor — three floors for a
+    // 2.76 m² bathroom, with nothing to say which one to remodel. Only the floor
+    // whose top is at the room's base, and the ceiling whose underside is at its
+    // top, face the room.
+    let mut s = Session::new();
+    run(&mut s, "wall", json!({"points": [[0, 0], [4000, 0], [4000, 3000], [0, 3000]], "closed": true}));
+    let boundary = json!([[0, 0], [4000, 0], [4000, 3000], [0, 3000]]);
+    // The basement slab under the room and the next storey's over it, drawn on the
+    // room's level at their own heights as a project that puts every slab on one
+    // level holds them, beside the room's own floor at its base.
+    let below = id(&run(&mut s, "floor", json!({"boundary": boundary, "offset": -2600})));
+    let own_floor = id(&run(&mut s, "floor", json!({"boundary": boundary})));
+    let above = id(&run(&mut s, "floor", json!({"boundary": boundary, "offset": 3000})));
+    // Likewise the ceilings: the basement's underside under the room, its own at
+    // its top (2600, under the room's limit below the level above), and the next
+    // storey's over it.
+    let low_ceiling = id(&run(&mut s, "ceiling", json!({"boundary": boundary, "offset": -400})));
+    let own_ceiling = id(&run(&mut s, "ceiling", json!({"boundary": boundary, "offset": 2600})));
+    let high_ceiling = id(&run(&mut s, "ceiling", json!({"boundary": boundary, "offset": 5600})));
+    let bath = id(&run(&mut s, "room", json!({"point": [2000, 1500], "name": "Bath"})));
+
+    let surfaces = finishes(&mut s, bath, "Existing");
+    let floors: Vec<&Value> = surfaces.iter().filter(|x| x["surface"] == "floor").collect();
+    assert_eq!(floors.len(), 1, "one floor faces the bathroom, not three: {surfaces:?}");
+    assert_eq!(floors[0]["element"], own_floor);
+    assert!(floors.iter().all(|x| x["element"] != below && x["element"] != above), "{floors:?}");
+    // And it says what it covers in the room, so it is told from another slab by
+    // more than its id: the room at the finished faces, about 3.8 x 2.8 m.
+    near(&floors[0]["area_m2"], 10.64);
+    let ceilings: Vec<&Value> = surfaces.iter().filter(|x| x["surface"] == "ceiling").collect();
+    assert_eq!(ceilings.len(), 1, "one ceiling faces the bathroom: {surfaces:?}");
+    assert_eq!(ceilings[0]["element"], own_ceiling);
+    assert!(ceilings.iter().all(|x| x["element"] != low_ceiling && x["element"] != high_ceiling), "{ceilings:?}");
+    near(&ceilings[0]["area_m2"], 10.64);
+
+    // A finish laid over the floor raises its top by its thickness and it is
+    // still the room's floor: the tolerance is for the build-up, not for a storey.
+    run(
+        &mut s,
+        "room_finishes",
+        json!({"id": bath, "phase": "Existing",
+               "edits": [{"element": own_floor, "surface": "floor", "layers": ceramic()}]}),
+    );
+    let floors: Vec<Value> = finishes(&mut s, bath, "Existing").into_iter().filter(|x| x["surface"] == "floor").collect();
+    assert_eq!(floors.len(), 1, "{floors:?}");
+    assert_eq!(floors[0]["element"], own_floor);
+}
+
+#[test]
+fn a_floor_surface_lights_from_the_calculated_division_before_any_snapshot_is_written() {
+    // The surface picked in Room Merge & Cut is lit in the view before it is
+    // edited, as a beam or column side is. Lighting only the regions of a
+    // snapshot already written left a floor dark until Apply — the designer
+    // chose between slabs by eye, and only the strip he had just written lit
+    // afterwards. The calculated division names the room before anything is
+    // written, and that is what lights.
+    let mut s = Session::new();
+    let (floor, _living, bath) = slab(&mut s);
+    let element = s.model.elements.get(floor).unwrap().clone();
+    assert!(
+        crate::room_outline::regions_at(&s.model, &element, Some("Existing")).is_none(),
+        "nothing written yet: no snapshot names the room"
+    );
+    let preview = crate::room_outline::surface_regions(&s.model, floor, bath, "Existing");
+    assert_eq!(preview.len(), 1, "{preview:?}");
+    assert!((preview[0].area() / 1e6 - 45.24).abs() < 0.011, "the room at the finished faces: {}", preview[0].area() / 1e6);
+    // Looking wrote nothing.
+    let element = s.model.elements.get(floor).unwrap().clone();
+    assert!(crate::room_outline::regions_at(&s.model, &element, Some("Existing")).is_none());
+
+    // And what no region covers — the strip under the partition wall, between
+    // the two rooms' finished faces — is no hole in the floor: it stands with
+    // the element's composition, in the pieces the 3D solid is built from and
+    // in the takeoff, as the plan already paints the whole floor first.
+    partition(&mut s);
+    let element = s.model.elements.get(floor).unwrap().clone();
+    let regions = crate::room_outline::regions_at(&s.model, &element, Some("New Construction")).unwrap();
+    let covered: f64 = regions.iter().map(|r| r.area()).sum::<f64>() / 1e6;
+    assert!((covered - 44.66).abs() < 0.011, "two rooms of 22.33: {covered}");
+    let Some(Element::Floor(f)) = s.model.elements.get(floor) else { panic!("the floor") };
+    let rest: f64 = crate::room_outline::remainder_pieces(&f.boundary, &f.openings, regions)
+        .iter()
+        .map(|piece| crate::geom::area(piece).abs())
+        .sum::<f64>()
+        / 1e6;
+    assert!((rest - (48.0 - covered)).abs() < 0.011, "under the walls, with the element's composition: {rest}");
+}
+
+#[test]
+fn separators_stopping_short_of_each_other_still_divide_the_old_total_region() {
+    // The yard as tested: an old snapshot holds the whole floor as one room's
+    // region, then a separator divides it — its north end stopping short of
+    // the horizontal separator, whose own end stops short of it, each drawn
+    // to the other and neither crossing it. The plan closed that corner and
+    // showed two rooms; the division here stayed one face, the east room
+    // redundant, and the west room's floor surface was the whole floor.
+    let mut s = Session::new();
+    run(&mut s, "wall", json!({"points": [[0, 0], [12000, 0], [12000, 8000], [0, 8000]], "closed": true}));
+    let floor = id(&run(&mut s, "floor", json!({"boundary": [[0, 0], [12000, 0], [12000, 8000], [0, 8000]]})));
+    run(&mut s, "floor_composition", json!({"id": floor, "phase": "Existing", "layers": grass()}));
+    let west = id(&run(&mut s, "room", json!({"point": [3000, 4000], "name": "Yard west"})));
+    // The old total division, written before any separator.
+    run(&mut s, "room_outline", json!({"id": floor, "phase": "Existing", "regions": true}));
+    assert_eq!(regions(&mut s, floor, "Existing").len(), 1);
+    near(&region_of(&mut s, floor, "Existing", west)["area_m2"], 90.09);
+
+    // The renovation: the two separators stopping short of each other at the
+    // north-west corner of the east area, and a room in the east.
+    run(&mut s, "phase", json!({"now": "New Construction"}));
+    run(&mut s, "room_separator", json!({"points": [[150, 7850], [5850, 7850]]}));
+    run(&mut s, "room_separator", json!({"points": [[6000, 7700], [6000, 150]]}));
+    let east = id(&run(&mut s, "room", json!({"point": [9000, 4000], "name": "Yard east"})));
+
+    // Each room's floor surface is its own side, not the old total.
+    let west_floor = surface(&mut s, west, "New Construction", "floor");
+    assert_eq!(west_floor["element"], floor);
+    near(&west_floor["area_m2"], 45.05);
+    let east_floor = surface(&mut s, east, "New Construction", "floor");
+    assert_eq!(east_floor["element"], floor);
+    near(&east_floor["area_m2"], 45.05);
+    // Existing still stands whole: the separators are not there yet.
+    assert_eq!(regions(&mut s, floor, "Existing").len(), 1);
+
+    // Apply at the west room writes the new division: two regions, the west
+    // in ceramic of its own, the east standing with the element's grass.
+    run(
+        &mut s,
+        "room_finishes",
+        json!({"id": west, "phase": "New Construction",
+               "edits": [{"element": floor, "surface": "floor", "layers": ceramic()}]}),
+    );
+    let written = regions(&mut s, floor, "New Construction");
+    assert_eq!(written.len(), 2, "{written:?}");
+    near(&region_of(&mut s, floor, "New Construction", west)["area_m2"], 45.05);
+    assert_eq!(region_of(&mut s, floor, "New Construction", west)["layers"][0]["material"], "Ceramic tile");
+    near(&region_of(&mut s, floor, "New Construction", east)["area_m2"], 45.05);
+    assert_eq!(region_of(&mut s, floor, "New Construction", east)["layers"], Value::Null);
+}
+
+#[test]
 fn a_room_demolished_with_its_walls_has_no_surfaces_and_the_new_room_has_its_own() {
     let mut s = Session::new();
     let (floor, living, bath) = slab(&mut s);

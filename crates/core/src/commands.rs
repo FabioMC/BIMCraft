@@ -21908,6 +21908,9 @@ fn room_finishes(s: &mut Session, p: &Value) -> R {
                 "category": s.model.elements.get(surface.element).map(|e| e.category()),
                 "surface": surface.kind.word(),
                 "span": surface.span,
+                // What a floor's or ceiling's region covers in the room, so the
+                // surface is told from another slab by more than its id.
+                "area_m2": surface.area / 1e6,
                 "layers": surface.layers,
                 "own": surface.own,
                 "held": surface.held,
