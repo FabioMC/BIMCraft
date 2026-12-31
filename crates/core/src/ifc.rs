@@ -4148,15 +4148,19 @@ pub(crate) fn export_with(m: &Model, reference_rooms: bool, at: Origin, schema: 
             }
             let at = w.place(Some(storey), (0.0, 0.0, 0.0), None);
             let shape = w.body(profile, bottom, rise, &[]);
-            let room_name = region
-                .room
-                .and_then(|g| m.elements.id(g))
-                .and_then(|room| match m.elements.get(room) {
+            let name_of = |guid: Option<crate::model::Guid>| {
+                guid.and_then(|g| m.elements.id(g)).and_then(|room| match m.elements.get(room) {
                     Some(Element::Room(r)) => Some(r.name.clone()),
                     _ => None,
                 })
-                .or_else(|| region.name.clone())
-                .unwrap_or_else(|| "Rest".to_string());
+            };
+            // A wall stretch is named by the rooms against its faces, each face's
+            // finish its own; a slab region by its room.
+            let room_name = match (name_of(region.exterior_room), name_of(region.interior_room)) {
+                (Some(ext), Some(int)) => format!("{ext} / {int}"),
+                (Some(name), None) | (None, Some(name)) => name,
+                (None, None) => name_of(region.room).or_else(|| region.name.clone()).unwrap_or_else(|| "Rest".to_string()),
+            };
             let part = w.add(format!(
                 "IFCBUILDINGELEMENTPART({},$,$,$,{},#{at},#{shape},'{id}',.USERDEFINED.)",
                 w.guid(REGION_PART, w.part(*id, i)),

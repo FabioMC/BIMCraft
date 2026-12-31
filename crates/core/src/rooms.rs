@@ -118,19 +118,9 @@ impl<'a> Rooms<'a> {
             RoomArea::Centre => Vec::new(),
             RoomArea::Finish | RoomArea::Wall => m.room_rings_in_phase(level, at, index, phase),
         };
-        let lines = match at {
-            RoomArea::Finish => {
-                let mut lines: Vec<(P2, P2)> = walls.iter().flat_map(|(_, ring)| geom::ring_edges(ring)).collect();
-                lines.extend(m.separators(level));
-                for o in m.bounding_columns(level) {
-                    lines.extend(geom::ring_edges(&o));
-                }
-                lines
-            }
-            // A centre line for a wall measured there, a finish face for one measured at its finish; the columns' faces
-            // and the separators are among them.
-            RoomArea::Centre | RoomArea::Wall => m.room_lines_in_phase(level, at, index, phase),
-        };
+        // A centre line for a wall measured there, a finish face for one measured at its finish; the columns' faces
+        // and the separators are among them, and a passage with no leaf is cut in them.
+        let lines = m.room_lines_in_phase(level, at, index, phase);
         let walls = walls.into_iter().map(|(id, ring)| {
             let b = geom::ring_box(&ring, 1.0);
             (id, ring, b)

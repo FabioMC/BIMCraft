@@ -1402,8 +1402,12 @@ pub struct BimApp {
     table_edit: Option<table_edit::TableEditor>,
     /// Instance Ceiling Composition, while it's open.
     ceiling_composition_dialog: Option<properties::CeilingCompositionDialog>,
+    /// Instance Floor Composition, while it's open.
+    floor_composition_dialog: Option<properties::FloorCompositionDialog>,
     /// Instance Wall Composition, while it's open.
     wall_composition_dialog: Option<properties::WallCompositionDialog>,
+    /// Room Merge & Cut, while it's open.
+    room_finishes_dialog: Option<properties::RoomMergeCutDialog>,
     /// Text Type Properties, while it's open.
     text_type_dialog: Option<notes::TextTypeDialog>,
     /// Viewport Type Properties, while it's open.
@@ -3168,7 +3172,9 @@ impl BimApp {
             note_after: None,
             table_edit: None,
             ceiling_composition_dialog: None,
+            floor_composition_dialog: None,
             wall_composition_dialog: None,
+            room_finishes_dialog: None,
             text_type_dialog: None,
             viewport_type_dialog: None,
             text_types_dialog: None,
@@ -4136,6 +4142,12 @@ impl BimApp {
         lang::set(self.lang);
         self.pump(&ctx);
         self.tidy();
+        // Room Merge & Cut is one screen of its own, not tied to the selection:
+        // it stays while rooms and surfaces are picked in it and in the view.
+        if self.room_finishes_dialog.is_some() {
+            let model = Arc::clone(&self.session.model);
+            self.room_merge_cut_dialog(&ctx, &model);
+        }
         // The schedule rows of the last frame; this frame's drawings fill them again.
         self.schedule_rows.clear();
         self.poll_updates(&ctx);
@@ -8760,6 +8772,20 @@ impl BimApp {
             let tip = msg!("Room Separator: lines that bound rooms as walls do, to split an open space; click from point to point");
             if big_button(ui, Icon::RoomSeparator, msg!("Room Separator"), matches!(self.tool, Tool::RoomSeparator(_)), tip).clicked() {
                 self.set_tool(Tool::RoomSeparator(None));
+            }
+            // The room instance: selecting a room opens its configuration — the
+            // floor, ceiling, wall faces and beam and column sides that bound it,
+            // finishes by phase in one sitting, instead of entering every element.
+            // An open area is delimited with Room Separator and a room placed in it.
+            let room_subject = match self.selection.as_slice() {
+                [id] if matches!(self.session.model.elements.get(*id), Some(Element::Room(_))) => Some(*id),
+                _ => None,
+            };
+            let tip = msg!(
+                "Room Merge & Cut: one screen for the finishes of every room and open area by phase — floor, ceiling, wall faces and beam and column sides — cut and united as the rooms' limits move. Delimit an open area with Room Separator and place a room in it"
+            );
+            if big_button(ui, Icon::RoomMergeCut, msg!("Room Merge & Cut"), false, tip).clicked() {
+                self.open_room_merge_cut(ui.ctx(), room_subject);
             }
             if !on_area_plan {
                 self.area_plan_button(ui);

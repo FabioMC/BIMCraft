@@ -2379,11 +2379,60 @@ impl Floor {
     /// one structure layer as thick as the type, of no material, as Edit Type shows it.
     /// Editing from empty would replace that implicit structure and the floor with it.
     pub fn seeded_layers(&self, phases: &[String], phase: &str, floor_type: &FloorType) -> Vec<Layer> {
-        let layers = self.composition_at(phases, phase, floor_type).0;
-        if layers.is_empty() && self.snapshot_at(phases, phase).is_none() {
-            vec![Layer { function: Function::Structure, material: String::new(), thickness: floor_type.thickness, ..Default::default() }]
-        } else {
-            layers.into_owned()
+        self.seeded_composition_with(phases, phase, floor_type, &[]).0
+    }
+
+    /// The build-up, top offset and framing an editor starts from in `phase` while the
+    /// designer is configuring several phases in one sitting: `pending` holds the phases
+    /// already edited there and not yet applied, each standing in for the snapshot of its
+    /// phase. Marking the whole build-up demolished in Demolition and moving on to New
+    /// Construction in the same sitting therefore seeds an empty list there — the
+    /// demolished structure is not in it, and no implicit structure is put in its place —
+    /// exactly as it does once the demolition has been applied: only layers, or the
+    /// structure whole, as a ceiling is configured. A floor with no snapshot in force
+    /// and none pending still seeds from its type, implicit structure and all, and a
+    /// phase whose build-up stands seeds with the layers standing there. A `new` mark
+    /// belongs to its snapshot's phase: seeded into a later phase, the layer stands as
+    /// existing work there, and writing that phase does not carry the mark forward.
+    pub fn seeded_composition_with(
+        &self,
+        phases: &[String],
+        phase: &str,
+        floor_type: &FloorType,
+        pending: &[FloorComposition],
+    ) -> (Vec<Layer>, Option<f64>, Option<String>) {
+        let at = phases.iter().position(|p| p == phase);
+        let effective = at.and_then(|at| {
+            self.compositions
+                .iter()
+                .filter(|c| !pending.iter().any(|p| p.phase == c.phase))
+                .chain(pending.iter())
+                .filter_map(|c| phases.iter().position(|p| p == &c.phase).map(|i| (i, c)))
+                .filter(|(i, _)| *i <= at)
+                .max_by_key(|(i, _)| *i)
+                .map(|(_, c)| c)
+        });
+        match effective {
+            Some(c) => {
+                let mut layers = layers_standing(&c.phase, phase, &c.layers).into_owned();
+                if c.phase != phase {
+                    for layer in &mut layers {
+                        layer.new = false;
+                    }
+                }
+                (layers, c.top_offset, c.framing.clone().or_else(|| self.framing.clone()))
+            }
+            None if floor_type.layers.is_empty() => (
+                vec![Layer {
+                    function: Function::Structure,
+                    material: String::new(),
+                    thickness: floor_type.thickness,
+                    ..Default::default()
+                }],
+                None,
+                self.framing.clone(),
+            ),
+            None => (floor_type.layers.clone(), None, self.framing.clone()),
         }
     }
 
@@ -2401,6 +2450,78 @@ impl Floor {
         }
         self.compositions.sort_by_key(|c| phases.iter().position(|p| p == &c.phase).unwrap_or(at));
         Ok(())
+    }
+}
+
+/// One sitting of configuring a floor's phases, in whatever order the designer visits
+/// them, as a ceiling's is configured: only layers, or the structure whole. Only a
+/// phase the designer actually changed from what it was seeded with is held as edited;
+/// a phase merely looked at is seeded afresh every time it is entered, from the phases
+/// edited so far and the snapshots already in the model. So a whole build-up marked
+/// demolished in Demolition leaves New Construction's list empty whether Existing was
+/// edited first, New Construction was looked at first, or the demolition was marked
+/// before anything else — and a new structure the designer created in a later phase
+/// stands as they made it, whichever phase they go on to edit. The common floor, whose
+/// slab stays, is configured the same way with its finishes alone.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FloorCompositionDraft {
+    /// The phases changed in this sitting, one composition each.
+    edited: Vec<FloorComposition>,
+    /// What the phase being shown was seeded with, before any edit made there: leaving
+    /// it unchanged holds nothing, leaving it changed holds the edit.
+    shown: Option<FloorComposition>,
+}
+
+impl FloorCompositionDraft {
+    /// The build-up, top offset and framing to show in `phase`: the edit made there
+    /// earlier in this sitting where there is one, else what stands there once the
+    /// phases edited so far are taken into account — a whole build-up demolished in an
+    /// earlier phase seeds an empty list, for the designer to create the new structure
+    /// in, with no implicit structure put in its place.
+    pub fn enter(
+        &mut self,
+        floor: &Floor,
+        phases: &[String],
+        phase: &str,
+        floor_type: &FloorType,
+    ) -> (Vec<Layer>, Option<f64>, Option<String>) {
+        let others: Vec<FloorComposition> = self.edited.iter().filter(|c| c.phase != phase).cloned().collect();
+        let (layers, top_offset, framing) = floor.seeded_composition_with(phases, phase, floor_type, &others);
+        self.shown = Some(FloorComposition { phase: phase.into(), layers: layers.clone(), top_offset, framing: framing.clone() });
+        match self.edited.iter().find(|c| c.phase == phase) {
+            Some(c) => (c.layers.clone(), c.top_offset, c.framing.clone()),
+            None => (layers, top_offset, framing),
+        }
+    }
+
+    /// Leaving the phase being shown with `composition` as it now stands: changed from
+    /// its seed, it is held as edited in this sitting; unchanged, nothing is held for
+    /// it, so entering it again seeds it afresh from the phases edited by then.
+    pub fn leave(&mut self, composition: FloorComposition) {
+        self.edited.retain(|c| c.phase != composition.phase);
+        if self.shown.as_ref() != Some(&composition) {
+            self.edited.push(composition);
+        }
+        self.shown = None;
+    }
+
+    /// Whether `composition`, as the phase being shown now stands, differs from its seed.
+    pub fn changed(&self, composition: &FloorComposition) -> bool {
+        self.shown.as_ref() != Some(composition)
+    }
+
+    /// Whether a phase at or before `phase` was edited in this sitting.
+    pub fn edited_at_or_before(&self, phases: &[String], phase: &str) -> bool {
+        let at = phases.iter().position(|p| p == phase);
+        self.edited.iter().any(|c| phases.iter().position(|p| p == &c.phase) <= at)
+    }
+
+    /// The phases edited in this sitting, in phase order, for Apply to write. A phase
+    /// merely looked at is not among them and is never written.
+    pub fn edited_in_phase_order(&self, phases: &[String]) -> Vec<FloorComposition> {
+        let mut edited = self.edited.clone();
+        edited.sort_by_key(|c| phases.iter().position(|p| p == &c.phase).unwrap_or(usize::MAX));
+        edited
     }
 }
 
@@ -2531,7 +2652,16 @@ impl Ceiling {
         });
         match effective {
             Some(c) => {
-                let layers = if c.phase != phase { c.layers.iter().filter(|l| !l.demolished).cloned().collect() } else { c.layers.clone() };
+                // A `new` mark belongs to its snapshot's phase: seeded into a later
+                // phase, the layer stands as existing work there, and writing that
+                // phase does not carry the mark forward to say it is new again.
+                let mut layers: Vec<Layer> =
+                    if c.phase != phase { c.layers.iter().filter(|l| !l.demolished).cloned().collect() } else { c.layers.clone() };
+                if c.phase != phase {
+                    for layer in &mut layers {
+                        layer.new = false;
+                    }
+                }
                 (layers, c.bottom_offset, c.grid)
             }
             None if ceiling_type.layers.is_empty() => (
@@ -2832,6 +2962,30 @@ impl CeilingComposition {
     }
 }
 
+/// Which face of a wall a room stands against: its exterior face or its interior face,
+/// in the wall's own layer order (exterior first). A wall between rooms has a finish on
+/// each face, and the two are configured apart: tile to the bathroom on one side, paint
+/// to the living room on the other, each stretch of each face by the room it faces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WallFace {
+    Exterior,
+    Interior,
+}
+
+impl WallFace {
+    pub const BOTH: [WallFace; 2] = [WallFace::Exterior, WallFace::Interior];
+    pub fn word(self) -> &'static str {
+        match self {
+            WallFace::Exterior => "exterior",
+            WallFace::Interior => "interior",
+        }
+    }
+    pub fn parse(word: &str) -> Option<WallFace> {
+        WallFace::BOTH.into_iter().find(|face| face.word() == word)
+    }
+}
+
 /// One region of an element in one phase: the part of a floor or a ceiling one room (or no
 /// room) holds, cut at the rooms' finished faces, or the stretch of a wall along its line
 /// between two room boundaries. The element stays one element, with one id: a boundary that
@@ -2842,6 +2996,11 @@ impl CeilingComposition {
 /// (a bathroom's ceramic over the one slab the wood runs through); none, it uses the
 /// element's composition in that phase — what a region two rooms have just united into holds,
 /// until the designer redoes its finish: the system picks no side and forces no union.
+/// A wall's stretch instead names the room against each face (`exterior_room`,
+/// `interior_room`, either none where no room stands there) and carries each face's own
+/// finish layers apart (`exterior_layers`, `interior_layers`: the layers outside the
+/// structure on that side, in the wall's layer order), so one wall creating a room on one
+/// side and facing two rooms on the other takes a finish per stretch per face.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutlineRegion {
@@ -2866,9 +3025,23 @@ pub struct OutlineRegion {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub span: Option<[f64; 2]>,
     /// The region's own complete build-up, in the element's layer order; none, the element's
-    /// composition in the phase.
+    /// composition in the phase. A floor's or a ceiling's region; a wall's stretch carries
+    /// its faces' finishes below instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layers: Option<Vec<Layer>>,
+    /// A wall stretch: the room against its exterior face, by GUID; none, no room there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exterior_room: Option<Guid>,
+    /// A wall stretch: the room against its interior face, by GUID; none, no room there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interior_room: Option<Guid>,
+    /// A wall stretch's exterior finish: its own layers outside the structure on the
+    /// exterior side, in the wall's layer order; none, the element's there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exterior_layers: Option<Vec<Layer>>,
+    /// A wall stretch's interior finish, likewise on the interior side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interior_layers: Option<Vec<Layer>>,
 }
 
 impl OutlineRegion {
@@ -2881,6 +3054,35 @@ impl OutlineRegion {
     /// A wall region's length along the wall, mm; 0 for a floor's or a ceiling's.
     pub fn length(&self) -> f64 {
         self.span.map_or(0.0, |[from, to]| (to - from).max(0.0))
+    }
+
+    /// The room against a wall stretch's `face`, by GUID.
+    pub fn face_room(&self, face: WallFace) -> Option<Guid> {
+        match face {
+            WallFace::Exterior => self.exterior_room,
+            WallFace::Interior => self.interior_room,
+        }
+    }
+
+    /// A wall stretch's own finish layers on `face`, where the designer gave it some.
+    pub fn face_layers(&self, face: WallFace) -> Option<&Vec<Layer>> {
+        match face {
+            WallFace::Exterior => self.exterior_layers.as_ref(),
+            WallFace::Interior => self.interior_layers.as_ref(),
+        }
+    }
+
+    pub fn face_layers_mut(&mut self, face: WallFace) -> &mut Option<Vec<Layer>> {
+        match face {
+            WallFace::Exterior => &mut self.exterior_layers,
+            WallFace::Interior => &mut self.interior_layers,
+        }
+    }
+
+    /// Whether the region carries a composition of its own anywhere: a slab region's
+    /// build-up, or either face's finish on a wall stretch.
+    pub fn has_own(&self) -> bool {
+        self.layers.is_some() || self.exterior_layers.is_some() || self.interior_layers.is_some()
     }
 }
 
@@ -2928,7 +3130,7 @@ impl OutlineSnapshot {
     /// The names it holds of library entries, held in a file as they are.
     pub(crate) fn names_mut(&mut self, f: &mut crate::names::Sink) {
         for region in &mut self.regions {
-            if let Some(layers) = &mut region.layers {
+            for layers in [&mut region.layers, &mut region.exterior_layers, &mut region.interior_layers].into_iter().flatten() {
                 crate::names::layers(layers, crate::names::Written::Name, f);
             }
         }
@@ -9339,6 +9541,9 @@ pub enum Operation {
     Sectional,
     /// A curtain winds onto a coil above the opening.
     Roller,
+    /// No leaf at all: a cased opening, a vão. The spaces it joins are one room,
+    /// where a door's leaf keeps two rooms apart.
+    Opening,
 }
 
 /// What a door, a window or a component can turn over: left to right (`hand`, a door's hinge) and front to back (`facing`,
@@ -9357,7 +9562,7 @@ impl Flips {
 }
 
 impl Operation {
-    pub const ALL: [Operation; 8] = [
+    pub const ALL: [Operation; 9] = [
         Operation::Swing,
         Operation::DoubleSwing,
         Operation::Sliding,
@@ -9366,6 +9571,7 @@ impl Operation {
         Operation::Fixed,
         Operation::Sectional,
         Operation::Roller,
+        Operation::Opening,
     ];
 
     /// Its name, as files and commands spell it.
@@ -9379,6 +9585,7 @@ impl Operation {
             Operation::Fixed => "fixed",
             Operation::Sectional => "sectional",
             Operation::Roller => "roller",
+            Operation::Opening => "opening",
         }
     }
 
@@ -9393,6 +9600,7 @@ impl Operation {
             Operation::Fixed => msg!("Fixed"),
             Operation::Sectional => msg!("Sectional"),
             Operation::Roller => msg!("Roller"),
+            Operation::Opening => msg!("Opening (no leaf)"),
         }
     }
 
@@ -9423,6 +9631,7 @@ impl Operation {
             Operation::Fixed => ".NOTDEFINED.",
             Operation::Sectional => ".USERDEFINED.",
             Operation::Roller => ".ROLLINGUP.",
+            Operation::Opening => ".NOTDEFINED.",
         }
     }
 
@@ -15677,6 +15886,13 @@ impl Model {
             return vec![LayerStatus::Existing; layers.len()];
         };
         let at = self.phases.iter().position(|p| p == phase).unwrap_or(0);
+        if at == 0 {
+            // The first phase has nothing standing before it: a snapshot there is the
+            // build-up as drawn, existing work throughout unless a layer is marked
+            // demolished or new. Classifying it against the type would call a layer
+            // new for merely naming the material of an implicit structure.
+            return classify_layers(&layers, &layers);
+        }
         let previous: Cow<[Layer]> = match at.checked_sub(1).and_then(|before| self.phases.get(before)) {
             Some(before) => self.wall_layers_at(w, Some(before)),
             None => match self.types.wall.get(&w.type_name) {
@@ -15692,6 +15908,136 @@ impl Model {
         };
         debug_assert_eq!(snapshot.layers.len(), layers.len());
         classify_layers(&layers, &previous)
+    }
+
+    /// What each of a floor's layers in `phase` (none: last phase) is there, in the order
+    /// [`Model::floor_layers_at`] gives them: existing, new or demolished
+    /// ([`classify_layers`]), as a wall's are read
+    /// ([`wall_layer_statuses_at`](Self::wall_layer_statuses_at)). The classification is
+    /// read in the snapshot's own phase, against the build-up standing at the end of the
+    /// phase before it — the type's, where the snapshot is in the first phase, so a
+    /// snapshot of the floor as drawn is existing work throughout. Inherited into a later
+    /// phase, a layer laid in the snapshot's phase stands as existing there, mark and
+    /// all; a floor with no snapshot in force is its type's, existing in every phase.
+    pub fn floor_layer_statuses_at(&self, f: &Floor, phase: Option<&str>) -> Vec<LayerStatus> {
+        let layers = self.floor_layers_at(f, phase);
+        let Some(phase) = self.floor_phase(phase) else {
+            return vec![LayerStatus::Existing; layers.len()];
+        };
+        let Some(snapshot) = f.snapshot_at(&self.phases, phase).filter(|c| c.phase == phase) else {
+            return vec![LayerStatus::Existing; layers.len()];
+        };
+        let at = self.phases.iter().position(|p| p == phase).unwrap_or(0);
+        if at == 0 {
+            // The first phase has nothing standing before it: a snapshot there is the
+            // build-up as drawn, existing work throughout unless a layer is marked
+            // demolished or new. Classifying it against the type would call a layer
+            // new for merely naming the material of an implicit structure.
+            return classify_layers(&layers, &layers);
+        }
+        let previous: Cow<[Layer]> = match at.checked_sub(1).and_then(|before| self.phases.get(before)) {
+            Some(before) => self.floor_layers_at(f, Some(before)),
+            None => match self.types.floor.get(&f.type_name) {
+                Some(ty) if !ty.layers.is_empty() => Cow::Borrowed(&ty.layers),
+                Some(ty) => Cow::Owned(vec![Layer {
+                    function: Function::Structure,
+                    material: String::new(),
+                    thickness: ty.thickness,
+                    ..Default::default()
+                }]),
+                None => Cow::Borrowed(&[]),
+            },
+        };
+        debug_assert_eq!(snapshot.layers.len(), layers.len());
+        classify_layers(&layers, &previous)
+    }
+
+    /// What each of a ceiling's layers in `phase` (none: last phase) is there, in the
+    /// order [`Model::ceiling_layers_at`] gives them: existing, new or demolished
+    /// ([`classify_layers`]), as a floor's are read
+    /// ([`floor_layer_statuses_at`](Self::floor_layer_statuses_at)). A ceiling replaced
+    /// whole — structure demolished in Demolition, a new structure created in New
+    /// Construction — has its new structure new there, by derivation where none like it
+    /// stood before and by the designer's mark where one did.
+    pub fn ceiling_layer_statuses_at(&self, c: &Ceiling, phase: Option<&str>) -> Vec<LayerStatus> {
+        let layers = self.ceiling_layers_at(c, phase);
+        let Some(phase) = self.floor_phase(phase) else {
+            return vec![LayerStatus::Existing; layers.len()];
+        };
+        let Some(snapshot) = c.snapshot_at(&self.phases, phase).filter(|x| x.phase == phase) else {
+            return vec![LayerStatus::Existing; layers.len()];
+        };
+        let at = self.phases.iter().position(|p| p == phase).unwrap_or(0);
+        if at == 0 {
+            // The first phase has nothing standing before it: a snapshot there is the
+            // build-up as drawn, existing work throughout unless a layer is marked
+            // demolished or new. Classifying it against the type would call a layer
+            // new for merely naming the material of an implicit structure.
+            return classify_layers(&layers, &layers);
+        }
+        let previous: Cow<[Layer]> = match at.checked_sub(1).and_then(|before| self.phases.get(before)) {
+            Some(before) => self.ceiling_layers_at(c, Some(before)),
+            None => match self.types.ceiling.get(&c.type_name) {
+                Some(ty) if !ty.layers.is_empty() => Cow::Borrowed(&ty.layers),
+                Some(ty) => Cow::Owned(vec![Layer {
+                    function: Function::Structure,
+                    material: String::new(),
+                    thickness: ty.thickness,
+                    ..Default::default()
+                }]),
+                None => Cow::Borrowed(&[]),
+            },
+        };
+        debug_assert_eq!(snapshot.layers.len(), layers.len());
+        classify_layers(&layers, &previous)
+    }
+
+    /// The layers a floor has new in `phase` (none: last phase): those its snapshot
+    /// there classifies new ([`floor_layer_statuses_at`](Self::floor_layer_statuses_at)),
+    /// each with where its top lies, mm above the floor's level, as
+    /// [`floor_demolished_layers_at`](Self::floor_demolished_layers_at) gives the ones
+    /// coming down. Presentation reads this; the model itself is the snapshot as written.
+    pub fn floor_new_layers_at(&self, f: &Floor, phase: Option<&str>) -> Vec<(Layer, f64)> {
+        let Some(snapshot) = self.floor_snapshot_at(f, phase) else { return Vec::new() };
+        if self.floor_phase(phase) != Some(snapshot.phase.as_str()) {
+            return Vec::new();
+        }
+        let statuses = self.floor_layer_statuses_at(f, phase);
+        let top = snapshot.top_offset.unwrap_or(f.offset);
+        let mut above = 0.0;
+        let mut out = Vec::new();
+        for (layer, status) in snapshot.layers.iter().zip(&statuses) {
+            if *status == LayerStatus::New {
+                out.push((layer.clone(), top - above));
+            }
+            above += layer.thickness.max(0.0);
+        }
+        out
+    }
+
+    /// The layers a ceiling has new in `phase` (none: last phase): those its snapshot
+    /// there classifies new
+    /// ([`ceiling_layer_statuses_at`](Self::ceiling_layer_statuses_at)), each with where
+    /// its underside lies, mm above the ceiling's level, as
+    /// [`ceiling_demolished_layers_at`](Self::ceiling_demolished_layers_at) gives the
+    /// ones coming down.
+    pub fn ceiling_new_layers_at(&self, c: &Ceiling, phase: Option<&str>) -> Vec<(Layer, f64)> {
+        let Some(snapshot) = self.ceiling_snapshot_at(c, phase) else { return Vec::new() };
+        if self.floor_phase(phase) != Some(snapshot.phase.as_str()) {
+            return Vec::new();
+        }
+        let statuses = self.ceiling_layer_statuses_at(c, phase);
+        let bottom = snapshot.bottom_offset.unwrap_or(c.offset);
+        let total: f64 = snapshot.layers.iter().map(|l| l.thickness.max(0.0)).sum();
+        let mut above = 0.0;
+        let mut out = Vec::new();
+        for (layer, status) in snapshot.layers.iter().zip(&statuses) {
+            above += layer.thickness.max(0.0);
+            if *status == LayerStatus::New {
+                out.push((layer.clone(), bottom + total - above));
+            }
+        }
+        out
     }
 
     /// The layers a floor has marked demolished in `phase` (none: last phase): those the
@@ -18434,12 +18780,106 @@ impl Model {
                 lines.extend(self.separators(level));
                 lines
             }
-            RoomArea::Wall => return self.each_wall_room_lines_in_phase(level, index, phase),
+            RoomArea::Wall => self.each_wall_room_lines_in_phase(level, index, phase),
         };
-        for o in self.bounding_columns(level) {
-            lines.extend(geom::ring_edges(&o));
+        if at != RoomArea::Wall {
+            for o in self.bounding_columns(level) {
+                lines.extend(geom::ring_edges(&o));
+            }
         }
-        lines
+        self.cut_passages(level, phase, lines)
+    }
+
+    /// The lines with a passage cut in each: a door type or family whose operation
+    /// is an opening with no leaf — a vão — joins the spaces either side into one
+    /// room, so the wall's boundary lines stop at its jambs and the jambs close
+    /// the wall's body either side of it. A door with a leaf cuts nothing: its
+    /// two rooms stay two, as a bathroom's does. Only a passage standing in
+    /// `phase` (none: the last) in a straight room-bounding wall of `level`,
+    /// its sill at the floor.
+    fn cut_passages(&self, level: Guid, phase: Option<&str>, lines: Vec<(P2, P2)>) -> Vec<(P2, P2)> {
+        let at = phase.and_then(|name| self.phases.iter().position(|p| p == name)).unwrap_or_else(|| self.phases.len().saturating_sub(1));
+        // Each passage: its wall's start, unit axis, span along it, half thickness.
+        let mut passages: Vec<(P2, P2, f64, f64, f64)> = Vec::new();
+        for e in self.elements.values() {
+            let Element::Door(o) = e else { continue };
+            if o.sill > 300.0
+                || !matches!(crate::phasing::status(self, e, at), Some(crate::phasing::Status::Existing | crate::phasing::Status::New))
+            {
+                continue;
+            }
+            let Some(dims) = self.opening_type_in_phase(e, phase) else { continue };
+            if dims.operation != Some(Operation::Opening) || dims.width <= 0.0 {
+                continue;
+            }
+            let Some(w) = self.wall(o.host) else { continue };
+            if w.arc != 0.0 || !self.room_bounding(w, level) {
+                continue;
+            }
+            let axis = (w.end - w.start).unit();
+            if axis.length() == 0.0 {
+                continue;
+            }
+            let half = self.wall_thickness_at(w, phase) / 2.0;
+            passages.push((w.start, axis, o.offset - dims.width / 2.0, o.offset + dims.width / 2.0, half));
+        }
+        if passages.is_empty() {
+            return lines;
+        }
+        let mut out: Vec<(P2, P2)> = Vec::new();
+        for (a, b) in lines {
+            // The parts of the segment outside every passage's rectangle.
+            let mut keep: Vec<(f64, f64)> = vec![(0.0, 1.0)];
+            for &(start, axis, u0, u1, half) in &passages {
+                let local = |p: P2| ((p - start).dot(axis), (p - start).dot(axis.perp()));
+                let (au, av) = local(a);
+                let (bu, bv) = local(b);
+                // Where the segment is inside the rectangle, a hair grown so a
+                // face line on its edge is cut too.
+                let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+                let mut inside = true;
+                for (x0, x1, min, max) in [(au, bu, u0, u1), (av, bv, -half - 0.5, half + 0.5)] {
+                    let d = x1 - x0;
+                    if d.abs() < 1e-12 {
+                        if x0 < min || x0 > max {
+                            inside = false;
+                        }
+                    } else {
+                        let (t0, t1) = ((min - x0) / d, (max - x0) / d);
+                        lo = lo.max(t0.min(t1));
+                        hi = hi.min(t0.max(t1));
+                    }
+                }
+                if inside && lo < hi {
+                    keep = keep
+                        .into_iter()
+                        .flat_map(|(s, e)| {
+                            let mut parts = Vec::new();
+                            if s < lo {
+                                parts.push((s, e.min(lo)));
+                            }
+                            if hi < e {
+                                parts.push((s.max(hi), e));
+                            }
+                            parts
+                        })
+                        .collect();
+                }
+            }
+            for (s, e) in keep {
+                let (p, q) = (a + (b - a) * s, a + (b - a) * e);
+                if p.dist(q) > 0.5 {
+                    out.push((p, q));
+                }
+            }
+        }
+        for &(start, axis, u0, u1, half) in &passages {
+            for u in [u0, u1] {
+                let c = start + axis * u;
+                out.push((c - axis.perp() * half, c + axis.perp() * half));
+            }
+        }
+        out
     }
 
     /// The rings of the room-bounding walls of `level` that measure rooms at `at`: what a plan keeps to tell a point in a
@@ -18938,7 +19378,7 @@ impl Model {
                     ));
                 }
                 for region in &snapshot.regions {
-                    if let Some(room) = region.room
+                    if let Some(room) = region.room.or(region.exterior_room).or(region.interior_room)
                         && !matches!(self.elements.get(room), Some(Element::Room(_)))
                     {
                         out.push(format!(
@@ -18958,7 +19398,7 @@ impl Model {
                             snapshot.phase
                         ));
                     }
-                    for layer in region.layers.iter().flatten() {
+                    for layer in region.layers.iter().chain(&region.exterior_layers).chain(&region.interior_layers).flatten() {
                         if !layer.thickness.is_finite() || layer.thickness < 0.0 {
                             out.push(format!(
                                 "{} {id}'s outline for phase `{}` has a layer of `{}` with invalid thickness {}",

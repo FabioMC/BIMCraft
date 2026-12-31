@@ -5024,6 +5024,102 @@ impl BimApp {
             };
             crate::properties::mark_member_face(&p, ring, *side, label_at);
         }
+        // A selected room, and the room whose finishes are being configured: its
+        // area demarcated at the finished faces of the view's phase, filled and
+        // outlined in the selection colour, so which area is being configured is
+        // seen — a room's own colour or label alone does not say where it ends.
+        {
+            let mut lit_rooms: Vec<Id> =
+                self.selection.iter().copied().filter(|id| matches!(model.elements.get(*id), Some(Element::Room(_)))).collect();
+            if let Some(dialog) = &self.room_finishes_dialog
+                && let Some(id) = dialog.id
+                && !lit_rooms.contains(&id)
+            {
+                lit_rooms.push(id);
+            }
+            let phase = self.graphics_now().phase.filter(|phase| model.phases.contains(phase)).or_else(|| model.phases.last().cloned());
+            if let Some(phase) = phase {
+                for id in lit_rooms {
+                    let Some(region) = bimcraft_core::room_outline::room_boundary(&model, id, &phase) else { continue };
+                    let fill = canvas_pal().accent.gamma_multiply(0.18);
+                    // Filled less its holes (a column standing in it), outlined whole.
+                    let piece = bimcraft_core::model::OutlineRegion {
+                        boundary: region.outer.clone(),
+                        openings: region.holes.clone(),
+                        ..Default::default()
+                    };
+                    let mut mesh = Mesh::default();
+                    for ring in bimcraft_core::room_outline::region_pieces(&piece) {
+                        let first = mesh.vertices.len() as u32;
+                        for q in &ring {
+                            mesh.colored_vertex(pos(rect.min, view.px(*q)), fill);
+                        }
+                        for [a, b, c] in geom::triangulate(&ring) {
+                            mesh.add_triangle(first + a as u32, first + b as u32, first + c as u32);
+                        }
+                    }
+                    p.add(Shape::mesh(mesh));
+                    for ring in std::iter::once(&region.outer).chain(&region.holes) {
+                        let pts: Vec<Pos2> = ring.iter().map(|q| pos(rect.min, view.px(*q))).collect();
+                        p.add(Shape::closed_line(pts, Stroke::new(2.5, canvas_pal().accent)));
+                    }
+                }
+            }
+        }
+        // The surface picked in Room Merge & Cut, lit in the view: a floor or
+        // ceiling region filled stronger, a wall stretch's face a thick line
+        // along it, a member side marked as its own dialog marks it.
+        if let Some(dialog) = &self.room_finishes_dialog
+            && let (Some(room), Some(key)) = (dialog.id, &dialog.surface)
+            && let Some(element) = model.elements.get(key.element)
+        {
+            use bimcraft_core::room_outline::RoomSurfaceKind;
+            let accent = canvas_pal().accent;
+            match key.kind {
+                RoomSurfaceKind::Floor | RoomSurfaceKind::Ceiling => {
+                    let guid = model.guid(room);
+                    if let Some(regions) = bimcraft_core::room_outline::regions_at(&model, element, Some(&dialog.phase)) {
+                        for region in regions.iter().filter(|r| r.room == Some(guid) && r.span.is_none()) {
+                            let mut mesh = Mesh::default();
+                            for ring in bimcraft_core::room_outline::region_pieces(region) {
+                                let first = mesh.vertices.len() as u32;
+                                for q in &ring {
+                                    mesh.colored_vertex(pos(rect.min, view.px(*q)), accent.gamma_multiply(0.35));
+                                }
+                                for [a, b, c] in geom::triangulate(&ring) {
+                                    mesh.add_triangle(first + a as u32, first + b as u32, first + c as u32);
+                                }
+                            }
+                            p.add(Shape::mesh(mesh));
+                            let pts: Vec<Pos2> = region.boundary.iter().map(|q| pos(rect.min, view.px(*q))).collect();
+                            p.add(Shape::closed_line(pts, Stroke::new(3.5, accent)));
+                        }
+                    }
+                }
+                RoomSurfaceKind::Wall(face) => {
+                    if let (Element::Wall(w), Some([from, to])) = (element, key.span) {
+                        let dir = (w.end - w.start).unit();
+                        let half = model.wall_thickness_at(w, Some(&dialog.phase)) / 2.0;
+                        let side = match face {
+                            bimcraft_core::model::WallFace::Exterior => dir.perp(),
+                            bimcraft_core::model::WallFace::Interior => dir.perp() * -1.0,
+                        };
+                        let a = pos(rect.min, view.px(w.start + dir * from + side * half));
+                        let b = pos(rect.min, view.px(w.start + dir * to + side * half));
+                        p.add(Shape::line_segment([a, b], Stroke::new(5.0, accent)));
+                    }
+                }
+                RoomSurfaceKind::Member(side) => {
+                    if let Some(face) = model.member_side_face(element, Some(&dialog.phase), side) {
+                        let ring: Vec<Pos2> = face.plan.iter().map(|q| pos(rect.min, view.px(*q))).collect();
+                        if !ring.is_empty() {
+                            let mid = ring.iter().fold(egui::Vec2::ZERO, |a, q| a + q.to_vec2()) / ring.len() as f32;
+                            crate::properties::mark_member_face(&p, ring, side, egui::pos2(mid.x, mid.y));
+                        }
+                    }
+                }
+            }
+        }
         // The guides' marks and the dwell ring are aids over the plan, not part of it: the retained plan is painted
         // after the preview pass, so they are drawn again here, on top.
         let marks = Scene { p: &p, m: &model, d: &d, place: d.place, level, key, v: &view };

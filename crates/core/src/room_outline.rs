@@ -3,11 +3,16 @@
 //! ([`OutlineSnapshot`]). Drawing a wall in a later phase across an existing floor divides it
 //! in that phase; demolishing or deleting the wall unites the regions again; moving the wall
 //! moves the frontier and each region keeps its own composition by the room it is. The cut is
-//! always at the rooms' finished faces, whatever measure the project takes room areas by. A
-//! finish region needs no room closed around it: a room separator, or a boundary drawn
-//! inside the one slab and named (ceramic at the barbecue, grass over the rest of the
-//! yard), cuts it the same way, and the drawn boundary is stored in the snapshot so every
-//! recut keeps it.
+//! always at the rooms' finished faces, whatever measure the project takes room areas by.
+//! An open area needs no wall closed around it: the room separator that delimits it
+//! (ceramic at the barbecue, grass over the rest of the yard) bounds a room there, and
+//! that room is configured like any other — the command is centred on the room
+//! ([`room_surfaces`]): selecting the room opens its finishes, the floor, ceiling, wall
+//! faces, beams and columns that delimit it, configured once per room and phase instead
+//! of element by element. A wall's stretch carries a finish per face, so a wall creating
+//! a room on one side and facing two rooms on the other takes tile to one stretch and
+//! paint to the next. Named regions drawn inside a slab by an earlier version still read
+//! and recut as they did; new ones are delimited with the room separator instead.
 //! Without a snapshot an element is one region exactly as it always was, and a project with
 //! no snapshot and no wall drawn in a later phase pays nothing here.
 
@@ -17,7 +22,9 @@ use std::collections::BTreeMap;
 use crate::engine::Session;
 use crate::geom::{self, P2, Region};
 use crate::ids::Changed;
-use crate::model::{Element, Guid, Id, Layer, LayerStatus, Model, OutlineRegion, OutlineSnapshot, RoomArea, TOL};
+use crate::model::{
+    Element, Function, Guid, Id, Layer, LayerStatus, MemberSide, Model, OutlineRegion, OutlineSnapshot, RoomArea, TOL, WallFace,
+};
 use crate::phasing::{self, Status};
 
 /// The outline snapshots element `e` carries, where it is one that can: a floor, a ceiling
@@ -67,12 +74,270 @@ pub fn element_layers<'a>(m: &'a Model, e: &'a Element, phase: Option<&str>) -> 
     }
 }
 
+/// A region's own build-up as it stands in a later phase than the one it was written
+/// in: a layer marked demolished there is gone, and a `new` mark belongs to its own
+/// phase, so what stands on is existing work — as an element's composition snapshot
+/// is seeded forward.
+pub fn standing_layers(layers: &[Layer]) -> Vec<Layer> {
+    layers.iter().filter(|layer| !layer.demolished).map(|layer| Layer { new: false, ..layer.clone() }).collect()
+}
+
+/// Regions carried into a later phase than the snapshot they were written in, each
+/// own build-up standing on there ([`standing_layers`]): cloning an inherited
+/// division to write a later phase's snapshot must not resurrect a layer demolished
+/// in the earlier one as demolished again, nor mark it new twice.
+pub fn standing_regions(regions: &[OutlineRegion]) -> Vec<OutlineRegion> {
+    regions
+        .iter()
+        .map(|region| OutlineRegion {
+            layers: region.layers.as_ref().map(|layers| standing_layers(layers)),
+            exterior_layers: region.exterior_layers.as_ref().map(|layers| standing_layers(layers)),
+            interior_layers: region.interior_layers.as_ref().map(|layers| standing_layers(layers)),
+            ..region.clone()
+        })
+        .collect()
+}
+
+/// The layers of a wall build-up outside its structure on `face`, in the wall's layer
+/// order: what a stretch's face finish is seeded with and replaces. A build-up with no
+/// structure layer is all core, so both faces seed empty and a finish is added outside it.
+pub fn wall_face_seed(layers: &[Layer], face: WallFace) -> Vec<Layer> {
+    let (first, last) = core_range(layers);
+    match face {
+        WallFace::Exterior => layers[..first].to_vec(),
+        WallFace::Interior => layers[last..].to_vec(),
+    }
+}
+
+/// Where a wall build-up's core stands in its layer order: the first structure layer to
+/// past the last, or the whole build-up where it has no structure layer.
+fn core_range(layers: &[Layer]) -> (usize, usize) {
+    let first = layers.iter().position(|l| l.function == Function::Structure);
+    let last = layers.iter().rposition(|l| l.function == Function::Structure);
+    match (first, last) {
+        (Some(first), Some(last)) => (first, last + 1),
+        _ => (0, layers.len()),
+    }
+}
+
+/// A wall stretch's effective build-up: the element's, with each face's own finish where
+/// the designer gave the stretch one, the structure and core untouched between them.
+fn wall_region_layers(base: &[Layer], region: &OutlineRegion, inherited: bool) -> Vec<Layer> {
+    let (first, last) = core_range(base);
+    let face = |layers: &Option<Vec<Layer>>, seed: &[Layer]| match layers {
+        Some(layers) if inherited => standing_layers(layers),
+        Some(layers) => layers.clone(),
+        None => seed.to_vec(),
+    };
+    let mut out = face(&region.exterior_layers, &base[..first]);
+    out.extend_from_slice(&base[first..last]);
+    out.extend(face(&region.interior_layers, &base[last..]));
+    out
+}
+
 /// The build-up `region` stands with in `phase`: its own where the designer gave it one,
-/// else the element's composition there.
+/// else the element's composition there. A region's own build-up written in an earlier
+/// phase stands in this one without its demolished layers and with no `new` mark
+/// ([`standing_layers`]); in its snapshot's own phase it stands as written, demolished
+/// layer and all, drawn demolished there. A wall stretch stands with the element's
+/// build-up and each face's own finish in place of the element's there.
 pub fn region_layers<'a>(m: &'a Model, e: &'a Element, region: &'a OutlineRegion, phase: Option<&str>) -> Cow<'a, [Layer]> {
+    let inherited = m.floor_phase(phase).is_some_and(|phase| outline_at(m, e, Some(phase)).is_some_and(|snapshot| snapshot.phase != phase));
+    if region.span.is_some() {
+        if !region.has_own() {
+            return element_layers(m, e, phase);
+        }
+        let base = element_layers(m, e, phase);
+        return Cow::Owned(wall_region_layers(&base, region, inherited));
+    }
     match &region.layers {
-        Some(layers) => Cow::Borrowed(layers),
+        Some(layers) => {
+            if inherited && layers.iter().any(|layer| layer.demolished || layer.new) {
+                Cow::Owned(standing_layers(layers))
+            } else {
+                Cow::Borrowed(layers)
+            }
+        }
         None => element_layers(m, e, phase),
+    }
+}
+
+/// The finish layers a region is edited with: a slab region's own build-up (or the
+/// element's, where it has none), a wall stretch's own finish on `face` (or the element's
+/// layers outside the structure there). `element_layers` is the element's build-up in the
+/// phase, pending edits included, as the dialog seeds the whole element.
+pub fn region_seed(region: &OutlineRegion, face: Option<WallFace>, element_layers: &[Layer], inherited: bool) -> (bool, Vec<Layer>) {
+    match face {
+        Some(face) => match region.face_layers(face) {
+            Some(layers) if inherited => (true, standing_layers(layers)),
+            Some(layers) => (true, layers.clone()),
+            None => (false, wall_face_seed(element_layers, face)),
+        },
+        None => match &region.layers {
+            Some(layers) if inherited => (true, standing_layers(layers)),
+            Some(layers) => (true, layers.clone()),
+            None => (false, element_layers.to_vec()),
+        },
+    }
+}
+
+/// Which region of an element a composition belongs to, across phases and recuts: the
+/// room whose space it is, by GUID, or the name of a finish region drawn inside the
+/// element, or neither — the rest outside every room, a new room to design. On a wall,
+/// the room against one face of a stretch and that face: the same wall facing two rooms
+/// on one side and one on the other is three finishes, not one. The same identity the
+/// outline snapshot preserves a region's composition by.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct RegionKey {
+    pub room: Option<Guid>,
+    pub name: Option<String>,
+    pub face: Option<WallFace>,
+}
+
+impl RegionKey {
+    pub fn of(region: &OutlineRegion) -> Self {
+        Self { room: region.room, name: region.name.clone(), face: None }
+    }
+
+    /// A wall stretch's face, by the room against it.
+    pub fn of_face(region: &OutlineRegion, face: WallFace) -> Self {
+        Self { room: region.face_room(face), name: None, face: Some(face) }
+    }
+
+    pub fn matches(&self, region: &OutlineRegion) -> bool {
+        match self.face {
+            Some(face) => region.span.is_some() && region.face_room(face) == self.room && region.name.is_none(),
+            None => region.span.is_none() && self.room == region.room && self.name == region.name,
+        }
+    }
+
+    /// The rest outside every room: no room, no drawn name, no wall face.
+    pub fn is_rest(&self) -> bool {
+        self.room.is_none() && self.name.is_none() && self.face.is_none()
+    }
+}
+
+/// One region's composition as edited in a sitting: the phase it is written in, which
+/// region, and its own build-up there — none, it goes back to the element's composition.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RegionCompositionEdit {
+    pub phase: String,
+    pub key: RegionKey,
+    pub layers: Option<Vec<Layer>>,
+}
+
+/// One sitting of configuring an element's regions, beside the draft of its whole
+/// composition and in whatever order the designer visits phases and regions: only a
+/// region actually changed from what it was seeded with is held as edited, and a phase
+/// or region merely looked at is seeded afresh every time it is entered, from the
+/// regions edited so far and the snapshots already in the model. Apply writes the
+/// edited regions in phase order, so an edit made in a later phase first and one made
+/// in an earlier phase after it land as the same snapshots either way round.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RegionCompositionDraft {
+    edited: Vec<RegionCompositionEdit>,
+    /// What the region being shown was seeded with: its phase, which region, whether
+    /// the build-up is its own, and the layers as shown.
+    shown: Option<(String, RegionKey, bool, Vec<Layer>)>,
+}
+
+impl RegionCompositionDraft {
+    /// The build-up to show for `key` in `phase`, and whether it is the region's own:
+    /// the edit made there earlier in this sitting where there is one, else an own
+    /// build-up edited in an earlier phase of the sitting standing on into this one,
+    /// else the region's own build-up in the outline snapshot in force, else the
+    /// element's composition there (`element_layers`, as the dialog seeds the whole
+    /// element in that phase, its own pending edits included) — a region without a
+    /// composition of its own uses the element's, and says so.
+    pub fn enter(&mut self, m: &Model, e: &Element, phase: &str, key: &RegionKey, element_layers: &[Layer]) -> (bool, Vec<Layer>) {
+        let at = m.phases.iter().position(|p| p == phase);
+        let pending = self
+            .edited
+            .iter()
+            .filter(|edit| &edit.key == key)
+            .filter_map(|edit| m.phases.iter().position(|p| p == &edit.phase).map(|i| (i, edit)))
+            .filter(|(i, _)| at.is_some_and(|at| *i <= at))
+            .max_by_key(|(i, _)| *i)
+            .map(|(_, edit)| edit);
+        let seed = match key.face {
+            Some(face) => wall_face_seed(element_layers, face),
+            None => element_layers.to_vec(),
+        };
+        let (own, layers) = match pending {
+            Some(edit) if edit.phase == phase => match &edit.layers {
+                Some(layers) => (true, layers.clone()),
+                None => (false, seed),
+            },
+            Some(edit) => match &edit.layers {
+                Some(layers) => (true, standing_layers(layers)),
+                None => (false, seed),
+            },
+            None => match outline_at(m, e, Some(phase))
+                .and_then(|snapshot| snapshot.regions.iter().find(|region| key.matches(region)).map(|region| (snapshot, region)))
+            {
+                Some((snapshot, region)) => region_seed(region, key.face, element_layers, snapshot.phase != phase),
+                None => (false, seed),
+            },
+        };
+        self.shown = Some((phase.to_string(), key.clone(), own, layers.clone()));
+        (own, layers)
+    }
+
+    /// Leaving the region being shown as it now stands: changed from its seed, it is
+    /// held as edited in this sitting — giving a region a composition of its own where
+    /// it used the element's is a change even with the layers untouched, and taking
+    /// its own away is one too; unchanged, nothing is held for it, so entering it
+    /// again seeds it afresh from what has been edited by then.
+    pub fn leave(&mut self, phase: &str, key: &RegionKey, own: bool, layers: Vec<Layer>) {
+        self.edited.retain(|edit| !(edit.phase == phase && &edit.key == key));
+        if self.shown.as_ref() != Some(&(phase.to_string(), key.clone(), own, layers.clone())) {
+            self.edited.push(RegionCompositionEdit { phase: phase.to_string(), key: key.clone(), layers: own.then_some(layers) });
+        }
+        self.shown = None;
+    }
+
+    /// Whether the region being shown, as it now stands, differs from its seed.
+    pub fn changed(&self, phase: &str, key: &RegionKey, own: bool, layers: &[Layer]) -> bool {
+        self.shown.as_ref().is_none_or(|(shown_phase, shown_key, shown_own, shown_layers)| {
+            shown_phase != phase || shown_key != key || *shown_own != own || shown_layers.as_slice() != layers
+        })
+    }
+
+    /// Whether a region stands with a composition of its own in `phase`, counting the
+    /// edits made so far in this sitting: for the selector to say which regions have
+    /// one before they are opened.
+    pub fn own_at(&self, m: &Model, e: &Element, phase: &str, key: &RegionKey) -> bool {
+        let at = m.phases.iter().position(|p| p == phase);
+        if let Some(edit) = self
+            .edited
+            .iter()
+            .filter(|edit| &edit.key == key)
+            .filter_map(|edit| m.phases.iter().position(|p| p == &edit.phase).map(|i| (i, edit)))
+            .filter(|(i, _)| at.is_some_and(|at| *i <= at))
+            .max_by_key(|(i, _)| *i)
+            .map(|(_, edit)| edit)
+        {
+            return edit.layers.is_some();
+        }
+        outline_at(m, e, Some(phase)).and_then(|snapshot| snapshot.regions.iter().find(|region| key.matches(region))).is_some_and(
+            |region| match key.face {
+                Some(face) => region.face_layers(face).is_some(),
+                None => region.layers.is_some(),
+            },
+        )
+    }
+
+    /// Whether nothing was edited in this sitting.
+    pub fn is_empty(&self) -> bool {
+        self.edited.is_empty()
+    }
+
+    /// The regions edited in this sitting, in phase order, for Apply to write. A phase
+    /// or region merely looked at is not among them and is never written.
+    pub fn edited_in_phase_order(&self, phases: &[String]) -> Vec<RegionCompositionEdit> {
+        let mut edited = self.edited.clone();
+        edited.sort_by_key(|edit| phases.iter().position(|p| p == &edit.phase).unwrap_or(usize::MAX));
+        edited
     }
 }
 
@@ -92,11 +357,21 @@ pub fn region_statuses(m: &Model, e: &Element, region: &OutlineRegion, phase: Op
     let _ = snapshot;
     let at = m.phases.iter().position(|p| p == phase).unwrap_or(0);
     let Some(before) = at.checked_sub(1).and_then(|i| m.phases.get(i)) else {
-        return vec![LayerStatus::Existing; layers.len()];
+        // The first phase has nothing standing before it: a region's build-up there
+        // is as drawn, existing work throughout unless a layer is marked demolished
+        // or new, as the element's own snapshot is read.
+        return crate::model::classify_layers(&layers, &layers);
     };
-    let previous: Cow<[Layer]> = match regions_at(m, e, Some(before))
-        .and_then(|regions| regions.iter().find(|r| r.room == region.room && r.name == region.name && r.layers.is_some()))
-    {
+    let previous: Cow<[Layer]> = match regions_at(m, e, Some(before)).and_then(|regions| {
+        regions.iter().find(|r| {
+            r.has_own()
+                && match (r.span, region.span) {
+                    (Some([a, b]), Some([c, d])) => a - TOL <= (c + d) / 2.0 && (c + d) / 2.0 <= b + TOL,
+                    (None, None) => r.room == region.room && r.name == region.name,
+                    _ => false,
+                }
+        })
+    }) {
         Some(old) => region_layers(m, e, old, Some(before)),
         None => element_layers(m, e, Some(before)),
     };
@@ -194,17 +469,49 @@ fn rooms_in_phase(m: &Model, level: Guid, at: usize) -> RoomsInPhase {
         .collect();
     let mut lines: Vec<(P2, P2)> = rings.iter().flat_map(|(_, ring)| geom::ring_edges(ring)).collect();
     // A room separator standing then: it bounds a room here, and it also cuts a floor or
-    // a ceiling into finish regions where no room is closed on either side.
+    // a ceiling into finish regions where no room is closed on either side. It is drawn
+    // to the limit the Room tool shows — a wall's centre line, its finished face, or
+    // short of either by the snap that placed it — so each end is run on to the first
+    // wall face or separator it meets, as the room plan runs it to the centre line:
+    // measured at the finished faces, an end stopping at the face or just short of it
+    // left the two areas one face here while the plan already showed two rooms, and
+    // the later room was redundant with no surfaces to configure.
     let mut separators: Vec<(P2, P2)> = Vec::new();
     for (_, e) in &m.elements {
         if let Element::RoomSeparator(rs) = e
             && m.same(rs.level, level)
             && phasing::status(m, e, at).is_some()
         {
-            lines.push((rs.start, rs.end));
             separators.push((rs.start, rs.end));
         }
     }
+    let wall_edges: Vec<(P2, P2)> = lines.clone();
+    let extended: Vec<(P2, P2)> = separators
+        .iter()
+        .map(|&(a, b)| {
+            let extend = |from: P2, end: P2| {
+                let way = (end - from).unit();
+                if !way.is_finite() {
+                    return end;
+                }
+                let reach = 2000.0;
+                let hit = wall_edges
+                    .iter()
+                    .chain(separators.iter())
+                    .filter_map(|&(c, d)| geom::crossing(end, end + way * reach, c, d).map(|t| t * reach))
+                    .filter(|d| *d > TOL)
+                    .min_by(f64::total_cmp);
+                match hit {
+                    // Just into the wall it meets, so the face closes at its face.
+                    Some(d) => end + way * (d + 10.0),
+                    None => end,
+                }
+            };
+            (extend(b, a), extend(a, b))
+        })
+        .collect();
+    lines.extend(extended.iter().copied());
+    let separators = extended;
     for outline in m.bounding_columns(level) {
         lines.extend(geom::ring_edges(&outline));
     }
@@ -357,8 +664,15 @@ fn slab_regions(m: &Model, id: Id, e: &Element, at: usize, drawn: &[Drawn]) -> R
             .find(|(_, boundary, openings)| geom::contains(boundary, p) && !openings.iter().any(|o| geom::contains(o, p)))
             .map(|(name, _, _)| name.clone());
         let room = if name.is_some() { None } else { rooms.iter().find(|r| crate::model::region_holds(&r.region, p)).map(|r| r.guid) };
+        // A residual sliver of rest — the hairline a finished face leaves against a
+        // join or a threshold — is no region to design: it would sit in the selector
+        // as a Rest of 0.0 m² beside the real ones, saying nothing. It stands with
+        // the element's composition, as what no region covers does.
+        if room.is_none() && name.is_none() && geom::area(&face).abs() < 10_000.0 {
+            continue;
+        }
         let own_holes: Vec<Vec<P2>> = holes.iter().filter(|h| sample(h, &[]).is_some_and(|q| geom::contains(&face, q))).cloned().collect();
-        regions.push(OutlineRegion { room, name, boundary: crate::commands::tidy(&face), openings: own_holes, span: None, layers: None });
+        regions.push(OutlineRegion { room, name, boundary: crate::commands::tidy(&face), openings: own_holes, ..Default::default() });
     }
     // In a steady order: a room's regions by room, the rest last, each by where it lies.
     regions.sort_by(|a, b| {
@@ -373,8 +687,10 @@ fn slab_regions(m: &Model, id: Id, e: &Element, at: usize, drawn: &[Drawn]) -> R
 }
 
 /// The stretches a wall is cut into in the phase at `at`, geometry only: cut where another
-/// wall standing then meets its line or a room boundary crosses it, each stretch the room
-/// on its interior side (its right), else the room on its exterior side, else the rest.
+/// wall standing then meets its line or a room boundary crosses it, each stretch naming
+/// the room against its exterior face and the room against its interior face, either
+/// none where no room stands there — a wall creating a room on one side and facing two
+/// on the other is cut where the two meet, and each stretch's faces finish apart.
 fn wall_regions(m: &Model, id: Id, e: &Element, at: usize) -> Result<Vec<OutlineRegion>, String> {
     let Element::Wall(w) = e else {
         return Err(refusal(m, e).unwrap_or_else(|| "not a wall".into()));
@@ -460,22 +776,15 @@ fn wall_regions(m: &Model, id: Id, e: &Element, at: usize) -> Result<Vec<Outline
             continue;
         }
         let mid = w.start + dir * ((from + to) / 2.0);
-        let interior = room_at(mid - dir.perp() * (half + 10.0));
-        let room = interior.or_else(|| room_at(mid + dir.perp() * (half + 10.0)));
+        let interior_room = room_at(mid - dir.perp() * (half + 10.0));
+        let exterior_room = room_at(mid + dir.perp() * (half + 10.0));
         match regions.last_mut() {
-            Some(last) if last.room == room => {
+            Some(last) if last.interior_room == interior_room && last.exterior_room == exterior_room => {
                 if let Some(span) = &mut last.span {
                     span[1] = to;
                 }
             }
-            _ => regions.push(OutlineRegion {
-                room,
-                name: None,
-                boundary: Vec::new(),
-                openings: Vec::new(),
-                span: Some([from, to]),
-                layers: None,
-            }),
+            _ => regions.push(OutlineRegion { span: Some([from, to]), exterior_room, interior_room, ..Default::default() }),
         }
     }
     Ok(regions)
@@ -561,7 +870,9 @@ fn came_from(new: &OutlineRegion, old: &OutlineRegion) -> bool {
 
 /// New regions with the compositions of the old ones they came from: a region that is one
 /// old region moved or split keeps its own composition; a region two old ones united into
-/// keeps none — the finish is the designer's to redo, and the system picks no side.
+/// keeps none — the finish is the designer's to redo, and the system picks no side. A wall
+/// stretch keeps each face's finish apart: uniting two finishes on one face loses that
+/// face's, the other face's standing as it was.
 pub fn preserve(old: &[OutlineRegion], mut new: Vec<OutlineRegion>) -> Vec<OutlineRegion> {
     for region in &mut new {
         // A drawn finish region is itself by name, wherever the frontier moved: it keeps
@@ -577,6 +888,17 @@ pub fn preserve(old: &[OutlineRegion], mut new: Vec<OutlineRegion>) -> Vec<Outli
             [one] => one.layers.clone(),
             _ => None,
         };
+        for face in WallFace::BOTH {
+            let kept = match from.as_slice() {
+                [one] => one.face_layers(face).cloned(),
+                [] => None,
+                many => {
+                    let first = many[0].face_layers(face);
+                    many.iter().all(|o| o.face_layers(face) == first).then(|| first.cloned()).flatten()
+                }
+            };
+            *region.face_layers_mut(face) = kept;
+        }
     }
     new
 }
@@ -590,6 +912,8 @@ fn same_division(a: &[OutlineRegion], b: &[OutlineRegion]) -> bool {
     let ring_same = |x: &[P2], y: &[P2]| x.len() == y.len() && x.iter().all(|p| y.iter().any(|q| p.dist(*q) <= TOL));
     a.iter().zip(b).all(|(x, y)| {
         x.room == y.room
+            && x.exterior_room == y.exterior_room
+            && x.interior_room == y.interior_room
             && x.name == y.name
             && match (x.span, y.span) {
                 (Some(s), Some(t)) => (s[0] - t[0]).abs() <= TOL && (s[1] - t[1]).abs() <= TOL,
@@ -705,7 +1029,7 @@ pub(crate) fn follow(s: &mut Session, before: &Model) -> Result<(), String> {
                     && !regions.is_empty()
                     && !same_division(&inherited, &regions)
                 {
-                    let regions = preserve(&inherited, regions);
+                    let regions = preserve(&standing_regions(&inherited), regions);
                     inherited = regions.clone();
                     let _ = OutlineSnapshot::set(&mut next, &m.phases, OutlineSnapshot { phase, regions });
                 }
@@ -787,7 +1111,11 @@ pub(crate) fn follow(s: &mut Session, before: &Model) -> Result<(), String> {
         if snapshots.iter().any(|s| s.phase == phase) {
             continue;
         }
-        let old: Vec<OutlineRegion> = OutlineSnapshot::at(snapshots, &m.phases, &phase).map_or_else(Vec::new, |s| s.regions.clone());
+        let old: Vec<OutlineRegion> = match OutlineSnapshot::at(snapshots, &m.phases, &phase) {
+            Some(snapshot) if snapshot.phase != phase => standing_regions(&snapshot.regions),
+            Some(snapshot) => snapshot.regions.clone(),
+            None => Vec::new(),
+        };
         let regions = preserve(&old, regions);
         let _ = OutlineSnapshot::set(snapshots, &m.phases, OutlineSnapshot { phase, regions });
     }
@@ -869,4 +1197,214 @@ pub fn remainder_pieces(boundary: &[P2], openings: &[Vec<P2>], regions: &[Outlin
             })
         })
         .collect()
+}
+
+/// What kind of surface of a room a [`RoomSurface`] is: the floor under it, the ceiling
+/// over it, one face of a wall stretch bounding it, or one side of a beam or column
+/// standing in or against it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RoomSurfaceKind {
+    Floor,
+    Ceiling,
+    Wall(WallFace),
+    Member(MemberSide),
+}
+
+impl RoomSurfaceKind {
+    /// Its name, as a command writes it: `floor`, `ceiling`, `wall-exterior`,
+    /// `wall-interior`, or a member side's word.
+    pub fn word(self) -> &'static str {
+        match self {
+            RoomSurfaceKind::Floor => "floor",
+            RoomSurfaceKind::Ceiling => "ceiling",
+            RoomSurfaceKind::Wall(WallFace::Exterior) => "wall-exterior",
+            RoomSurfaceKind::Wall(WallFace::Interior) => "wall-interior",
+            RoomSurfaceKind::Member(side) => side.word(),
+        }
+    }
+
+    pub fn parse(word: &str) -> Option<RoomSurfaceKind> {
+        match word {
+            "floor" => Some(RoomSurfaceKind::Floor),
+            "ceiling" => Some(RoomSurfaceKind::Ceiling),
+            "wall-exterior" => Some(RoomSurfaceKind::Wall(WallFace::Exterior)),
+            "wall-interior" => Some(RoomSurfaceKind::Wall(WallFace::Interior)),
+            _ => MemberSide::parse(word).map(RoomSurfaceKind::Member),
+        }
+    }
+}
+
+/// One surface of a room in one phase, as the room's own configuration lists it: the
+/// element that carries it, which surface of it faces the room, the layers it stands
+/// with there (a floor's or ceiling's region build-up, a wall face's finish layers, a
+/// member side's stack), whether those layers are its own or the element's, and whether
+/// a member face is held against a wall or floor and takes no finish in this phase. A
+/// wall stretch says where along the wall it runs, so two stretches of one wall facing
+/// the room are two surfaces.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoomSurface {
+    pub element: Id,
+    pub kind: RoomSurfaceKind,
+    pub span: Option<[f64; 2]>,
+    pub layers: Vec<Layer>,
+    pub own: bool,
+    pub held: bool,
+}
+
+/// The boundary of room `room_id` in `phase`, at the finished faces standing then:
+/// what selecting the room demarcates in the view, so the area being configured is
+/// the area seen. None where no boundary closes it in that phase.
+pub fn room_boundary(m: &Model, room_id: Id, phase: &str) -> Option<Region> {
+    let Some(e @ Element::Room(room)) = m.elements.get(room_id) else { return None };
+    let at = phasing::index(m, phase)?;
+    phasing::status(m, e, at)?;
+    let guid = m.elements.guid(room_id)?;
+    let (rooms, _, _) = rooms_in_phase(m, room.level, at);
+    rooms.into_iter().find(|r| r.guid == guid).map(|r| r.region)
+}
+
+/// The division of `e` a room's surfaces are read from in `phase`: the snapshot in
+/// force where it names the room, else the division as it would be cut now — a small
+/// room placed after the snapshot was written (the bathroom beside the bedroom) is
+/// not in the standing division, and reading only that would leave it no floor to
+/// configure. Looking writes nothing either way.
+fn division_for_room(m: &Model, e: &Element, id: Id, phase: &str, guid: Guid) -> Vec<OutlineRegion> {
+    let names = |regions: &[OutlineRegion]| {
+        regions.iter().any(|r| r.room == Some(guid) || r.exterior_room == Some(guid) || r.interior_room == Some(guid))
+    };
+    let standing = regions_at(m, e, Some(phase)).map(|regions| regions.to_vec());
+    // The division as the boundary stands now, compositions preserved by room: a
+    // snapshot written before a separator or a room divided the element still names
+    // the old room over the whole of it, and reading only that left the new area
+    // with the old division — the yard one region, the bathroom no floor of its
+    // own. Looking writes nothing; applying writes this division.
+    match compute(m, id, phase) {
+        Ok(regions) if names(&regions) => match &standing {
+            Some(old) => preserve(old, regions),
+            None => regions,
+        },
+        _ => standing.unwrap_or_default(),
+    }
+}
+
+/// The surfaces of room `room_id` in `phase`: the floor and ceiling regions under and
+/// over it, each wall stretch face bounding it, and each beam or column side facing it,
+/// all cut at the finished faces standing in that phase. This is the room instance the
+/// designer configures once per room instead of entering every element: writing a
+/// surface writes the snapshot that already carries it (the region's, the wall face's,
+/// the member side's), so the element dialogs and this one are the same writing. A room
+/// no boundary closes in that phase — demolished with its walls, or not yet made — has
+/// no surfaces there; a new room in the renovation phase has its own. An open area
+/// delimited by room separators is a room like any other here.
+pub fn room_surfaces(m: &Model, room_id: Id, phase: &str) -> Vec<RoomSurface> {
+    let Some(e @ Element::Room(room)) = m.elements.get(room_id) else { return Vec::new() };
+    let Some(at) = phasing::index(m, phase) else { return Vec::new() };
+    if phasing::status(m, e, at).is_none() {
+        return Vec::new();
+    }
+    let Some(guid) = m.elements.guid(room_id) else { return Vec::new() };
+    let (rooms, _, _) = rooms_in_phase(m, room.level, at);
+    let Some(mine) = rooms.iter().find(|r| r.guid == guid) else { return Vec::new() };
+    let base = m.elevation(room.level) + room.base_offset;
+    let top = base + m.room_height(room);
+    let mut out: Vec<RoomSurface> = Vec::new();
+    for (id, e) in &m.elements {
+        if phasing::status(m, e, at).is_none() {
+            continue;
+        }
+        match e {
+            Element::Floor(_) | Element::Ceiling(_) => {
+                if refusal(m, e).is_some() {
+                    continue;
+                }
+                let regions = division_for_room(m, e, *id, phase, guid);
+                for region in &regions {
+                    if region.room != Some(guid) {
+                        continue;
+                    }
+                    let snapshot_phase = outline_at(m, e, Some(phase)).map(|s| s.phase.as_str());
+                    let (own, layers) = region_seed(region, None, &element_layers(m, e, Some(phase)), snapshot_phase != Some(phase));
+                    out.push(RoomSurface {
+                        element: *id,
+                        kind: if matches!(e, Element::Floor(_)) { RoomSurfaceKind::Floor } else { RoomSurfaceKind::Ceiling },
+                        span: None,
+                        layers,
+                        own,
+                        held: false,
+                    });
+                }
+            }
+            Element::Wall(w) => {
+                if refusal(m, e).is_some() || !m.same(w.level, room.level) {
+                    continue;
+                }
+                let regions = division_for_room(m, e, *id, phase, guid);
+                let snapshot_phase = outline_at(m, e, Some(phase)).map(|s| s.phase.as_str());
+                for region in &regions {
+                    for face in WallFace::BOTH {
+                        if region.face_room(face) != Some(guid) {
+                            continue;
+                        }
+                        let (own, layers) =
+                            region_seed(region, Some(face), &element_layers(m, e, Some(phase)), snapshot_phase != Some(phase));
+                        out.push(RoomSurface {
+                            element: *id,
+                            kind: RoomSurfaceKind::Wall(face),
+                            span: region.span,
+                            layers,
+                            own,
+                            held: false,
+                        });
+                    }
+                }
+            }
+            Element::StructuralColumn(_) | Element::Beam(_) => {
+                if m.member_finish_refusal_at(*id, e).is_some() {
+                    continue;
+                }
+                let z = match e {
+                    Element::StructuralColumn(_) => m.column_span(e),
+                    _ => match m.run_geom(e) {
+                        Some(g) => g.z_span(),
+                        None => continue,
+                    },
+                };
+                if z.1 <= base + TOL || z.0 >= top - TOL {
+                    continue;
+                }
+                let held = m.member_held_sides(*id, Some(phase));
+                for &side in m.member_sides(e) {
+                    let Some(face) = m.member_side_face(e, Some(phase), side) else { continue };
+                    if face.plan.len() < 2 {
+                        continue;
+                    }
+                    let mid = face.plan.iter().fold(P2(0.0, 0.0), |a, q| a + *q) * (1.0 / face.plan.len() as f64);
+                    let sample = mid + face.outward * 10.0;
+                    if !crate::model::region_holds(&mine.region, sample) {
+                        continue;
+                    }
+                    out.push(RoomSurface {
+                        element: *id,
+                        kind: RoomSurfaceKind::Member(side),
+                        span: None,
+                        layers: m.member_layers_at(e, Some(phase), side).into_owned(),
+                        own: crate::model::MemberComposition::snapshot_at(m.member_compositions(e), &m.phases, phase)
+                            .is_some_and(|c| c.sides.iter().any(|s| s.side == side)),
+                        held: held.contains(&side),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    // In the order a room is configured: floor, ceiling, walls, beams and columns, each
+    // by element and stretch.
+    let rank = |kind: RoomSurfaceKind| match kind {
+        RoomSurfaceKind::Floor => 0,
+        RoomSurfaceKind::Ceiling => 1,
+        RoomSurfaceKind::Wall(_) => 2,
+        RoomSurfaceKind::Member(_) => 3,
+    };
+    out.sort_by_key(|surface| (rank(surface.kind), surface.element, surface.span.map_or(0, |[from, _]| from as i64)));
+    out
 }

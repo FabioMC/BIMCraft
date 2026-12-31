@@ -22,11 +22,13 @@ use bimcraft_core::flips::FlipWay;
 use bimcraft_core::key_tables as core_key_tables;
 use bimcraft_core::library::Kind as LibKind;
 use bimcraft_core::model::{
-    CeilingComposition, CeilingCompositionDraft, Element, Flips, Function, Guid, Id, Layer, Location, MemberSide, Model, ParameterKind,
-    ProjectParameter, RoomArea, Scope, WallArea, WallComposition, WallCompositionDraft,
+    CeilingComposition, CeilingCompositionDraft, Element, Flips, FloorComposition, FloorCompositionDraft, Function, Guid, Id, Layer,
+    Location, MemberSide, Model, ParameterKind, ProjectParameter, RoomArea, Scope, WallArea, WallComposition, WallCompositionDraft,
+    WallFace,
 };
 use bimcraft_core::photos;
 use bimcraft_core::ready_made;
+use bimcraft_core::room_outline::{RegionCompositionDraft, RegionCompositionEdit, RegionKey, RoomSurface, RoomSurfaceKind};
 use bimcraft_core::rooms::Rooms;
 use bimcraft_core::schedule::matching::Match;
 use bimcraft_core::schedule::{self, Field, Filter, Op, Sort};
@@ -74,6 +76,22 @@ pub(crate) struct CeilingCompositionDialog {
     bottom: (bool, f64),
     grid: (bool, f64),
     draft: CeilingCompositionDraft,
+    regions: RegionChoice,
+}
+
+/// Instance Floor Composition while it is open: the floor, the phase being shown and
+/// its build-up as it stands there, and the draft of the phases edited in this
+/// sitting. Kept in the app, not in egui's temp data: configuring the phases in any
+/// order, from whichever view the floor stands in, is one sitting, and its state must
+/// survive every frame and pass of the dialog's own window.
+pub(crate) struct FloorCompositionDialog {
+    id: Id,
+    phase: String,
+    layers: Vec<Layer>,
+    top: (bool, f64),
+    framing: Option<String>,
+    draft: FloorCompositionDraft,
+    regions: RegionChoice,
 }
 
 /// Instance Wall Composition while it is open: the wall, the phase being shown and
@@ -86,6 +104,133 @@ pub(crate) struct WallCompositionDialog {
     phase: String,
     layers: Vec<Layer>,
     draft: WallCompositionDraft,
+    regions: RegionChoice,
+}
+
+/// Room Merge & Cut while it is open: the room, the phase and surface being shown, its
+/// layers as they stand there, and the surfaces edited in this sitting across phases.
+/// Kept in the app, as the composition dialogs are: configuring the room's surfaces
+/// and phases in any order is one sitting, and Apply writes the edited ones together
+/// through `room_finishes`; a surface or phase merely looked at is never written.
+pub(crate) struct RoomMergeCutDialog {
+    pub(crate) id: Option<Id>,
+    pub(crate) phase: String,
+    pub(crate) surface: Option<RoomSurfaceKey>,
+    layers: Vec<Layer>,
+    own: bool,
+    held: bool,
+    seed: Vec<Layer>,
+    entered: (bool, Vec<Layer>),
+    edits: Vec<RoomSurfaceEdit>,
+}
+
+/// One surface of a room, as the dialog holds it between phases.
+#[derive(Clone, PartialEq)]
+pub(crate) struct RoomSurfaceKey {
+    pub(crate) element: Id,
+    pub(crate) kind: RoomSurfaceKind,
+    pub(crate) span: Option<[f64; 2]>,
+}
+
+impl RoomSurfaceKey {
+    fn of(surface: &RoomSurface) -> RoomSurfaceKey {
+        RoomSurfaceKey { element: surface.element, kind: surface.kind, span: surface.span }
+    }
+}
+
+/// One surface edited in a Room Merge & Cut sitting: its layers of its own, or none to
+/// use the element's composition again.
+#[derive(Clone)]
+struct RoomSurfaceEdit {
+    room: Id,
+    phase: String,
+    key: RoomSurfaceKey,
+    layers: Option<Vec<Layer>>,
+}
+
+/// Which region of the element a composition dialog is showing, beside the whole
+/// element: none, the whole element as it always was; a region, its own build-up or
+/// the element's where it has none of its own. `element_seed` is the whole element's
+/// build-up in the phase being shown, pending edits included, which a region without
+/// a composition of its own stands with and starts from when it is given one.
+#[derive(Clone, Default)]
+pub(crate) struct RegionChoice {
+    draft: RegionCompositionDraft,
+    key: Option<RegionKey>,
+    own: bool,
+    element_seed: Vec<Layer>,
+}
+
+/// What a room surface is called in the dialog: its element and which surface of it
+/// faces the room, a wall stretch by where it runs.
+fn room_surface_label(model: &Model, surface: &RoomSurface) -> String {
+    let element = surface.element;
+    match surface.kind {
+        RoomSurfaceKind::Floor => tf("Floor {}", &[&element.to_string()]),
+        RoomSurfaceKind::Ceiling => tf("Ceiling {}", &[&element.to_string()]),
+        RoomSurfaceKind::Wall(face) => {
+            let face = t(if face == WallFace::Exterior { "exterior" } else { "interior" });
+            match surface.span {
+                Some([from, to]) => {
+                    tf("Wall {} — {} face ({}–{} mm)", &[&element.to_string(), face, &format!("{from:.0}"), &format!("{to:.0}")])
+                }
+                None => tf("Wall {} — {} face", &[&element.to_string(), face]),
+            }
+        }
+        RoomSurfaceKind::Member(side) => {
+            let category = model.elements.get(element).map_or("member", |e| e.category());
+            tf("{} {} — {} side", &[t(category), &element.to_string(), t(side.word())])
+        }
+    }
+}
+
+/// Enter a surface of the room in a phase: its layers as they stand there, or as
+/// edited earlier in this sitting, and the element's composition it starts from.
+fn room_surface_enter(model: &Model, room: Id, phase: &str, key: &RoomSurfaceKey, dialog: &mut RoomMergeCutDialog) {
+    let surfaces = bimcraft_core::room_outline::room_surfaces(model, room, phase);
+    let Some(surface) = surfaces.iter().find(|surface| RoomSurfaceKey::of(surface) == *key) else { return };
+    dialog.surface = Some(key.clone());
+    dialog.held = surface.held;
+    dialog.seed = match (key.kind, model.elements.get(key.element)) {
+        (RoomSurfaceKind::Wall(face), Some(element)) => {
+            bimcraft_core::room_outline::wall_face_seed(&bimcraft_core::room_outline::element_layers(model, element, Some(phase)), face)
+        }
+        (RoomSurfaceKind::Member(side), Some(element)) => model.member_layers_at(element, Some(phase), side).into_owned(),
+        (_, Some(element)) => bimcraft_core::room_outline::element_layers(model, element, Some(phase)).into_owned(),
+        _ => surface.layers.clone(),
+    };
+    match dialog.edits.iter().find(|edit| edit.room == room && edit.phase == phase && edit.key == *key) {
+        Some(edit) => {
+            dialog.own = edit.layers.is_some();
+            dialog.layers = edit.layers.clone().unwrap_or_else(|| dialog.seed.clone());
+        }
+        None => {
+            dialog.own = surface.own;
+            dialog.layers = surface.layers.clone();
+        }
+    }
+    dialog.entered = (dialog.own, dialog.layers.clone());
+}
+
+/// Leave the surface being shown: held in the sitting only where the designer
+/// changed it, so visiting surfaces and rooms in any order writes nothing until
+/// Apply.
+fn room_surface_leave(dialog: &mut RoomMergeCutDialog) {
+    let (Some(room), Some(key)) = (dialog.id, dialog.surface.clone()) else { return };
+    dialog.edits.retain(|edit| !(edit.room == room && edit.phase == dialog.phase && edit.key == key));
+    if (dialog.own, &dialog.layers) != (dialog.entered.0, &dialog.entered.1) {
+        dialog.edits.push(RoomSurfaceEdit { room, phase: dialog.phase.clone(), key, layers: dialog.own.then(|| dialog.layers.clone()) });
+    }
+}
+
+/// Why a region edit cannot be written, where it cannot: a room region is addressed
+/// by its room, and a room that is no longer there cannot be addressed. Checked
+/// before anything is written, so a sitting never lands half applied.
+fn region_edit_refusal(model: &Model, edits: &[RegionCompositionEdit]) -> Option<String> {
+    edits.iter().find_map(|edit| {
+        let room_gone = edit.key.name.is_none() && edit.key.room.is_some_and(|guid| model.elements.id(guid).is_none());
+        room_gone.then(|| t("A region's room is no longer in the project, so its composition cannot be written.").to_string())
+    })
 }
 
 use crate::icons::{self, Icon};
@@ -3777,12 +3922,16 @@ impl BimApp {
             Subject::Element(id) if matches!(model.elements.get(id), Some(Element::StructuralColumn(_) | Element::Beam(_))) => Some(id),
             _ => None,
         };
+        let room_id = match subject {
+            Subject::Element(id) if matches!(model.elements.get(id), Some(Element::Room(_))) => Some(id),
+            _ => None,
+        };
         ui.horizontal(|ui| {
             if categories.len() < 2 {
                 ui.label(&filter);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let below = layered_id.or(wall_id).or(member_id).is_some();
+                let below = layered_id.or(wall_id).or(member_id).or(room_id).is_some();
                 if !below && ui.add_enabled(self.can_edit_type(), Button::new(t("Edit Type"))).clicked() {
                     self.edit_type();
                 }
@@ -3814,7 +3963,7 @@ impl BimApp {
                 }
             });
         });
-        if layered_id.or(wall_id).or(member_id).is_some() {
+        if layered_id.or(wall_id).or(member_id).or(room_id).is_some() {
             // Side by side where the palette is wide enough, else one under the other: never past its edge.
             ui.horizontal_wrapped(|ui| {
                 let button = |label| Button::new(t(label)).wrap_mode(egui::TextWrapMode::Extend);
@@ -3823,7 +3972,10 @@ impl BimApp {
                     self.edit_type();
                 }
                 let refusal = member_id.and_then(|id| model.elements.get(id).and_then(|e| model.member_finish_refusal_at(id, e)));
-                let compose = ui.add_enabled(refusal.is_none(), button(msg!("Edit Instance Composition…")));
+                let compose = ui.add_enabled(
+                    refusal.is_none(),
+                    button(if room_id.is_some() { msg!("Room Merge & Cut…") } else { msg!("Edit Instance Composition…") }),
+                );
                 let compose = match &refusal {
                     Some(why) => compose.on_hover_text(why.as_str()),
                     None => compose,
@@ -3832,6 +3984,7 @@ impl BimApp {
                     && let Subject::Element(id) = subject
                 {
                     match model.elements.get(id) {
+                        Some(Element::Room(_)) => self.open_room_merge_cut(ui.ctx(), Some(id)),
                         Some(Element::Ceiling(_)) => self.open_ceiling_instance_composition(ui.ctx(), &model, id),
                         Some(Element::Floor(_)) => self.open_floor_instance_composition(ui.ctx(), &model, id),
                         Some(Element::Wall(_)) => self.open_wall_instance_composition(ui.ctx(), &model, id),
@@ -4152,24 +4305,453 @@ impl BimApp {
         }
     }
 
+    /// Writes the regions edited in a composition dialog's sitting, in phase order,
+    /// through `room_outline`: a room's region by its room, the rest as the rest, a
+    /// drawn finish region by its name, each with its own build-up or null to use the
+    /// element's composition again. Earlier phases first, so a later phase's snapshot
+    /// is cloned from the division as the earlier edits left it, whichever order the
+    /// designer configured them in.
+    fn run_region_edits(&mut self, model: &Model, id: Id, edits: &[RegionCompositionEdit]) {
+        for edit in edits {
+            let layers = edit.layers.as_ref().map_or(json!(null), |layers| json!(layers));
+            let params = if let Some(face) = edit.key.face {
+                let room = edit.key.room.and_then(|guid| model.elements.id(guid)).map_or(json!(null), |room| json!(room));
+                json!({"id": id, "phase": edit.phase, "room": room, "face": face.word(), "layers": layers})
+            } else if let Some(name) = &edit.key.name {
+                json!({"id": id, "phase": edit.phase, "region": name, "layers": layers})
+            } else if let Some(room) = edit.key.room.and_then(|guid| model.elements.id(guid)) {
+                json!({"id": id, "phase": edit.phase, "room": room, "layers": layers})
+            } else {
+                json!({"id": id, "phase": edit.phase, "room": null, "layers": layers})
+            };
+            self.run("room_outline", params);
+        }
+    }
+
+    /// Room Merge & Cut's own button, and the room's Properties button of the same
+    /// name: one screen for every room and open area, opened on the selected room
+    /// where there is one, else the first room standing in the phase shown.
+    /// Looking writes nothing; no snapshot is cut until an edit is applied.
+    pub(crate) fn open_room_merge_cut(&mut self, _ctx: &Context, room: Option<Id>) {
+        let model = Arc::clone(&self.session.model);
+        let phase =
+            self.graphics_now().phase.filter(|p| model.phases.contains(p)).or_else(|| model.phases.last().cloned()).unwrap_or_default();
+        let at = model.phases.iter().position(|p| p == &phase).unwrap_or(0);
+        let id = room.filter(|id| matches!(model.elements.get(*id), Some(Element::Room(_)))).or_else(|| {
+            model
+                .elements
+                .iter()
+                .find(|(_, e)| matches!(e, Element::Room(_)) && bimcraft_core::phasing::status(&model, e, at).is_some())
+                .map(|(id, _)| *id)
+        });
+        let mut dialog = RoomMergeCutDialog {
+            id,
+            phase: phase.clone(),
+            surface: None,
+            layers: Vec::new(),
+            own: false,
+            held: false,
+            seed: Vec::new(),
+            entered: (false, Vec::new()),
+            edits: Vec::new(),
+        };
+        if let Some(id) = id
+            && let Some(surface) = bimcraft_core::room_outline::room_surfaces(&model, id, &phase).first()
+        {
+            let key = RoomSurfaceKey::of(surface);
+            room_surface_enter(&model, id, &phase, &key, &mut dialog);
+        }
+        self.room_finishes_dialog = Some(dialog);
+    }
+
+    /// The one screen: rooms and open areas on the left, the surfaces bounding
+    /// the room picked in the middle, its layers on the right — floor, ceiling,
+    /// each wall stretch face, each beam and column side facing it, by phase,
+    /// configured here once per room in any order and applied together. The
+    /// window is the designer's to move; the room picked is demarcated in the
+    /// view and the surface picked is lit there, so what is being configured is
+    /// seen while it is configured. An element's own dialog configures only that
+    /// element; a room's finishes are configured only here.
+    pub(crate) fn room_merge_cut_dialog(&mut self, ctx: &Context, model: &Model) {
+        let Some(mut dialog) = self.room_finishes_dialog.take() else { return };
+        if !model.phases.contains(&dialog.phase) {
+            dialog.phase = model.phases.last().cloned().unwrap_or_default();
+            dialog.surface = None;
+        }
+        let mut apply = false;
+        let mut cancel = false;
+        let mut open = true;
+        let strong = model.material_priorities;
+        let at = model.phases.iter().position(|p| p == &dialog.phase).unwrap_or(0);
+        // Every room standing in the phase, by name and number: the new rooms the
+        // Room tool and the separator delimited are picked here, not by entering
+        // each element they touch.
+        let mut rooms: Vec<(Id, String, Option<f64>)> = model
+            .elements
+            .iter()
+            .filter_map(|(id, e)| match e {
+                Element::Room(room) if bimcraft_core::phasing::status(model, e, at).is_some() => {
+                    let name = if room.name.trim().is_empty() { t("Room").to_string() } else { room.name.clone() };
+                    let label = if room.number.trim().is_empty() { name } else { format!("{name} {}", room.number) };
+                    let area = bimcraft_core::room_outline::room_boundary(model, *id, &dialog.phase).map(|r| r.area() / 1e6);
+                    Some((*id, label, area))
+                }
+                _ => None,
+            })
+            .collect();
+        rooms.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+        if dialog.id.is_some_and(|id| !rooms.iter().any(|(room, _, _)| *room == id)) {
+            dialog.id = rooms.first().map(|(id, _, _)| *id);
+            dialog.surface = None;
+        }
+        egui::Window::new(t("Room Merge & Cut"))
+            .id(UiId::unique("room-merge-cut-window"))
+            .open(&mut open)
+            .default_width(1040.0 + if strong { typeprops::PRIORITY } else { 0.0 })
+            .min_width(760.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(t("Apply from phase"));
+                    let mut phase = dialog.phase.clone();
+                    egui::ComboBox::from_id_salt("room-merge-cut-phase").selected_text(phase.as_str()).show_ui(ui, |ui| {
+                        for candidate in &model.phases {
+                            ui.selectable_value(&mut phase, candidate.clone(), candidate);
+                        }
+                    });
+                    if phase != dialog.phase {
+                        room_surface_leave(&mut dialog);
+                        dialog.phase = phase;
+                        dialog.surface = None;
+                    }
+                    ui.label(
+                        RichText::new(t("Pick a room, then a surface. The room and the surface are marked in the view."))
+                            .small()
+                            .color(pal().muted),
+                    );
+                });
+                ui.separator();
+                ui.horizontal_top(|ui| {
+                    // The rooms and open areas.
+                    ui.vertical(|ui| {
+                        ui.set_width(190.0);
+                        ui.label(RichText::new(t("Rooms")).strong());
+                        ScrollArea::vertical().id_salt("room-merge-cut-rooms").max_height(430.0).show(ui, |ui| {
+                            if rooms.is_empty() {
+                                ui.label(t("No room stands in this phase. Place a room with the Room tool; delimit an open area with Room Separator and place a room in it."));
+                            }
+                            for (room, label, area) in &rooms {
+                                let text = match area {
+                                    Some(area) => format!("{label} — {area:.2} m²"),
+                                    None => format!("{label} — {}", t("no boundary")),
+                                };
+                                if ui.selectable_label(dialog.id == Some(*room), text).clicked() && dialog.id != Some(*room) {
+                                    room_surface_leave(&mut dialog);
+                                    dialog.id = Some(*room);
+                                    dialog.surface = None;
+                                }
+                            }
+                        });
+                    });
+                    ui.separator();
+                    let Some(id) = dialog.id else {
+                        ui.label(t("Place a room with the Room tool; delimit an open area with Room Separator and place a room in it."));
+                        return;
+                    };
+                    let surfaces = bimcraft_core::room_outline::room_surfaces(model, id, &dialog.phase);
+                    // The surfaces bounding the room picked.
+                    ui.vertical(|ui| {
+                        ui.set_width(270.0);
+                        ui.label(RichText::new(t("Surfaces")).strong());
+                        ScrollArea::vertical().id_salt("room-merge-cut-surfaces").max_height(430.0).show(ui, |ui| {
+                            if surfaces.is_empty() {
+                                ui.label(t(
+                                    "No boundary closes this room in this phase, so it has no surfaces here. A demolished room is demolished with its walls; place a new room in the renovation phase. Delimit an open area with Room Separator.",
+                                ));
+                            }
+                            let mut group = "";
+                            for surface in &surfaces {
+                                let heading = match surface.kind {
+                                    RoomSurfaceKind::Floor => "Floor",
+                                    RoomSurfaceKind::Ceiling => "Ceiling",
+                                    RoomSurfaceKind::Wall(_) => "Walls",
+                                    RoomSurfaceKind::Member(_) => "Beams and columns",
+                                };
+                                if heading != group {
+                                    group = heading;
+                                    ui.label(RichText::new(t(heading)).small().color(pal().muted));
+                                }
+                                let key = RoomSurfaceKey::of(surface);
+                                let mut label = room_surface_label(model, surface);
+                                if dialog.edits.iter().any(|edit| {
+                                    edit.room == id && edit.phase == dialog.phase && edit.key == key && edit.layers.is_some()
+                                }) || (dialog.surface.as_ref() == Some(&key) && dialog.own)
+                                {
+                                    label = tf("{} — own composition", &[&label]);
+                                }
+                                if surface.held {
+                                    label = tf("{} — held, no finish", &[&label]);
+                                }
+                                if ui.selectable_label(dialog.surface.as_ref() == Some(&key), label).clicked()
+                                    && dialog.surface.as_ref() != Some(&key)
+                                {
+                                    room_surface_leave(&mut dialog);
+                                    room_surface_enter(model, id, &dialog.phase.clone(), &key, &mut dialog);
+                                }
+                            }
+                        });
+                    });
+                    ui.separator();
+                    // The layers of the surface picked.
+                    ui.vertical(|ui| {
+                        if surfaces.is_empty() {
+                            return;
+                        }
+                        if dialog.surface.is_none()
+                            && let Some(first) = surfaces.first()
+                        {
+                            let key = RoomSurfaceKey::of(first);
+                            room_surface_enter(model, id, &dialog.phase.clone(), &key, &mut dialog);
+                        }
+                        if dialog.held {
+                            ui.label(
+                                RichText::new(t(
+                                    "This face is held against a wall or a floor in this phase and takes no finish here. Demolish what holds it and set the finish in the phase the face stands free.",
+                                ))
+                                .small()
+                                .color(pal().muted),
+                            );
+                        } else if dialog.own {
+                            ui.label(RichText::new(t("This surface has its own composition.")).small().color(pal().muted));
+                            if ui.button(t("Use the element's composition")).clicked() {
+                                dialog.own = false;
+                                dialog.layers = dialog.seed.clone();
+                            }
+                        } else {
+                            ui.label(RichText::new(t("This surface uses the element's composition.")).small().color(pal().muted));
+                            if ui.button(t("Give this surface its own composition")).clicked() {
+                                dialog.own = true;
+                            }
+                        }
+                        ui.separator();
+                        if dialog.layers.is_empty() {
+                            ui.label(t("No layers. Add a layer to define this surface's finish."));
+                        }
+                        let editable = dialog.own && !dialog.held;
+                        let mut remove = None;
+                        let mut move_up = None;
+                        let mut move_down = None;
+                        let last = dialog.layers.len().saturating_sub(1);
+                        let finish_only =
+                            matches!(dialog.surface.as_ref().map(|key| key.kind), Some(RoomSurfaceKind::Wall(_) | RoomSurfaceKind::Member(_)));
+                        ui.add_enabled_ui(editable, |ui| {
+                            ScrollArea::vertical().id_salt("room-merge-cut-layers").max_height(360.0).show(ui, |ui| {
+                                egui::Grid::new(("room-merge-cut-layers", id))
+                                    .num_columns(if strong { 7 } else { 6 })
+                                    .striped(true)
+                                    .spacing(vec2(8.0, 4.0))
+                                    .show(ui, |ui| {
+                                        let function = ui.label(RichText::new(t("Function")).color(pal().muted));
+                                        let material = ui.label(RichText::new(t("Material")).color(pal().muted));
+                                        if strong {
+                                            ui.label(RichText::new(t("Priority")).color(pal().muted));
+                                        }
+                                        let thickness = ui.label(RichText::new(t("Thickness (mm)")).color(pal().muted));
+                                        ui.label(RichText::new(t("New")).color(pal().muted));
+                                        ui.label(RichText::new(t("Demolish")).color(pal().muted));
+                                        ui.label("");
+                                        ui.end_row();
+                                        for (index, layer) in dialog.layers.iter_mut().enumerate() {
+                                            let c = egui::ComboBox::from_id_salt(("room-merge-cut-function", id, index))
+                                                .selected_text(match layer.function {
+                                                    Function::Structure => t("Structure"),
+                                                    Function::Substrate => t("Substrate"),
+                                                    Function::Thermal => t("Thermal"),
+                                                    Function::Membrane => t("Membrane"),
+                                                    Function::Finish => t("Finish"),
+                                                })
+                                                .width(110.0)
+                                                .show_ui(ui, |ui| {
+                                                    for function in Function::ALL {
+                                                        if finish_only && function == Function::Structure {
+                                                            continue;
+                                                        }
+                                                        let label = match function {
+                                                            Function::Structure => t("Structure"),
+                                                            Function::Substrate => t("Substrate"),
+                                                            Function::Thermal => t("Thermal"),
+                                                            Function::Membrane => t("Membrane"),
+                                                            Function::Finish => t("Finish"),
+                                                        };
+                                                        ui.selectable_value(&mut layer.function, function, label);
+                                                    }
+                                                });
+                                            c.response.labelled_by(function.id);
+                                            let c = egui::ComboBox::from_id_salt(("room-merge-cut-material", id, index))
+                                                .selected_text(if layer.material.is_empty() { t("(none)") } else { layer.material.as_str() })
+                                                .width(150.0)
+                                                .show_ui(ui, |ui| {
+                                                    ui.selectable_value(&mut layer.material, String::new(), t("(none)"));
+                                                    for material in model.materials.keys() {
+                                                        ui.selectable_value(&mut layer.material, material.clone(), material);
+                                                    }
+                                                });
+                                            c.response.labelled_by(material.id);
+                                            if strong {
+                                                typeprops::priority_label(ui, model, &layer.material, bimcraft_core::priority::UNSET);
+                                            }
+                                            ui.add_sized(
+                                                [70.0, ui.spacing().interact_size.y],
+                                                egui::DragValue::new(&mut layer.thickness).speed(0.5).range(0.0..=5000.0),
+                                            )
+                                            .labelled_by(thickness.id);
+                                            let new = if layer.new {
+                                                RichText::new(t("New")).color(ui.visuals().error_fg_color).strong()
+                                            } else {
+                                                RichText::new(t("New")).color(pal().muted)
+                                            };
+                                            ui.push_id(("room-merge-cut-new", id, index), |ui| ui.checkbox(&mut layer.new, new))
+                                                .inner
+                                                .on_hover_text(t(
+                                                    "New in this phase: shown in red here, existing work from the next phase. A layer laid where none like it stood is new without the mark",
+                                                ));
+                                            let demolish = if layer.demolished {
+                                                RichText::new(t("Demolish")).color(ui.visuals().error_fg_color).strong()
+                                            } else {
+                                                RichText::new(t("Demolish")).color(pal().muted)
+                                            };
+                                            ui.push_id(("room-merge-cut-demolish", id, index), |ui| {
+                                                ui.checkbox(&mut layer.demolished, demolish)
+                                            })
+                                            .inner
+                                            .on_hover_text(t("Demolished in this phase: shown in red here, gone from the next phase"));
+                                            ui.horizontal(|ui| {
+                                                if ui.add_enabled(index > 0, egui::Button::new("↑").small()).on_hover_text(t("Move layer up")).clicked()
+                                                {
+                                                    move_up = Some(index);
+                                                }
+                                                if ui
+                                                    .add_enabled(index < last, egui::Button::new("↓").small())
+                                                    .on_hover_text(t("Move layer down"))
+                                                    .clicked()
+                                                {
+                                                    move_down = Some(index);
+                                                }
+                                                if ui.button(t("Remove")).clicked() {
+                                                    remove = Some(index);
+                                                }
+                                            });
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                        });
+                        if (remove.is_some() || move_up.is_some() || move_down.is_some())
+                            && composition_act_once(ui.ctx(), "room-merge-cut-acted", id)
+                        {
+                            if let Some(index) = remove.filter(|i| *i < dialog.layers.len()) {
+                                dialog.layers.remove(index);
+                            }
+                            if let Some(index) = move_up.filter(|i| *i > 0 && *i < dialog.layers.len()) {
+                                dialog.layers.swap(index, index - 1);
+                            }
+                            if let Some(index) = move_down.filter(|i| *i + 1 < dialog.layers.len()) {
+                                dialog.layers.swap(index, index + 1);
+                            }
+                        }
+                        if ui.add_enabled(editable, egui::Button::new(t("Add Layer"))).clicked()
+                            && composition_act_once(ui.ctx(), "room-merge-cut-acted", id)
+                        {
+                            if dialog.layers.is_empty() && !finish_only {
+                                let thickness = match dialog.surface.as_ref().and_then(|key| model.elements.get(key.element)) {
+                                    Some(Element::Floor(floor)) => {
+                                        model.types.floor.get(&floor.type_name).map_or(200.0, |ty| ty.thickness)
+                                    }
+                                    Some(Element::Ceiling(ceiling)) => {
+                                        model.types.ceiling.get(&ceiling.type_name).map_or(200.0, |ty| ty.thickness)
+                                    }
+                                    _ => 200.0,
+                                };
+                                dialog.layers.push(Layer {
+                                    function: Function::Structure,
+                                    material: String::new(),
+                                    thickness,
+                                    ..Default::default()
+                                });
+                            } else {
+                                let material = model.materials.keys().next().cloned().unwrap_or_else(|| "New Material".into());
+                                dialog.layers.push(Layer { function: Function::Finish, material, thickness: 10.0, ..Default::default() });
+                            }
+                        }
+                    });
+                });
+                ui.separator();
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    cancel = ui.button(t("Cancel")).clicked();
+                    apply = ui.add(crate::popup::primary(t("Apply"))).clicked();
+                });
+            });
+        if !open {
+            cancel = true;
+        }
+        if apply {
+            room_surface_leave(&mut dialog);
+            // Edits grouped by room: one sitting may configure several rooms.
+            let mut by_room: Vec<(Id, Vec<Value>)> = Vec::new();
+            for edit in &dialog.edits {
+                let value = json!({
+                    "element": edit.key.element,
+                    "surface": edit.key.kind.word(),
+                    "span": edit.key.span,
+                    "phase": edit.phase,
+                    "layers": edit.layers.as_ref().map_or(json!(null), |layers| json!(layers)),
+                });
+                match by_room.iter_mut().find(|(room, _)| *room == edit.room) {
+                    Some((_, edits)) => edits.push(value),
+                    None => by_room.push((edit.room, vec![value])),
+                }
+            }
+            let mut done = true;
+            for (room, edits) in by_room {
+                if self.run("room_finishes", json!({"id": room, "phase": dialog.phase, "edits": edits})).is_none() {
+                    done = false;
+                    break;
+                }
+            }
+            if done {
+                return;
+            }
+            // Refused: the sitting stays open with its edits, to be put right.
+            if let (Some(id), Some(key)) = (dialog.id, dialog.surface.clone()) {
+                room_surface_enter(model, id, &dialog.phase.clone(), &key, &mut dialog);
+            }
+        }
+        if !cancel {
+            self.room_finishes_dialog = Some(dialog);
+        }
+    }
+
     /// Opens the instance-scoped composition dialog, seeded from the effective build-up at the active phase.
-    fn open_floor_instance_composition(&mut self, ctx: &Context, model: &Model, id: Id) {
+    fn open_floor_instance_composition(&mut self, _ctx: &Context, model: &Model, id: Id) {
         let Some(Element::Floor(floor)) = model.elements.get(id) else { return };
         let Some(floor_type) = model.types.floor.get(&floor.type_name) else { return };
         let phase =
             self.graphics_now().phase.filter(|p| model.phases.contains(p)).or_else(|| model.phases.last().cloned()).unwrap_or_default();
-        let layers = floor.seeded_layers(&model.phases, &phase, floor_type);
-        let top_offset = floor.snapshot_at(&model.phases, &phase).and_then(|c| c.top_offset);
+        // Configuring the floor's behaviour across its phases happens in this one
+        // sitting, from whichever view the floor stands in, in whatever order the
+        // designer visits the phases; Apply writes the phases edited. Only layers, or
+        // the structure whole, as a ceiling is configured.
+        let mut draft = FloorCompositionDraft::default();
+        let (layers, top_offset, framing) = draft.enter(floor, &model.phases, &phase, floor_type);
         let effective_top = model.floor_top_offset_at(floor, Some(&phase));
-        let open_key = UiId::unique(("floor-instance-composition-open", id));
-        let phase_key = UiId::unique(("floor-instance-composition-phase", id));
-        let layers_key = UiId::unique(("floor-instance-composition-layers", id));
-        let top_key = UiId::unique(("floor-instance-composition-top", id));
-        ctx.data_mut(|data| {
-            data.insert_temp(open_key, true);
-            data.insert_temp(phase_key, phase);
-            data.insert_temp(layers_key, layers);
-            data.insert_temp(top_key, (top_offset.is_some() || effective_top != floor.offset, effective_top));
+        let regions = RegionChoice::default();
+        self.floor_composition_dialog = Some(FloorCompositionDialog {
+            id,
+            phase,
+            layers,
+            top: (top_offset.is_some(), top_offset.unwrap_or(effective_top)),
+            framing,
+            draft,
+            regions,
         });
     }
 
@@ -4178,38 +4760,32 @@ impl BimApp {
     fn floor_instance_composition_dialog(&mut self, ctx: &Context, model: &Model, id: Id) {
         let Some(Element::Floor(floor)) = model.elements.get(id) else { return };
         let Some(floor_type) = model.types.floor.get(&floor.type_name) else { return };
-        let open_key = UiId::unique(("floor-instance-composition-open", id));
-        let phase_key = UiId::unique(("floor-instance-composition-phase", id));
-        let layers_key = UiId::unique(("floor-instance-composition-layers", id));
-        let top_key = UiId::unique(("floor-instance-composition-top", id));
-        let mut open = ctx.data(|data| data.get_temp::<bool>(open_key)).unwrap_or(false);
-        if !open {
-            return;
+        let Some(mut dialog) = self.floor_composition_dialog.take().filter(|d| d.id == id) else { return };
+        if !model.phases.contains(&dialog.phase) {
+            dialog.phase = model.phases.last().cloned().unwrap_or_default();
+            let (layers, top_offset, framing) = dialog.draft.enter(floor, &model.phases, &dialog.phase.clone(), floor_type);
+            dialog.layers = layers;
+            dialog.top = (top_offset.is_some(), top_offset.unwrap_or(floor.offset));
+            dialog.framing = framing;
         }
-        let mut phase = ctx
-            .data(|data| data.get_temp::<String>(phase_key))
-            .filter(|p| model.phases.contains(p))
-            .or_else(|| model.phases.last().cloned())
-            .unwrap_or_default();
-        let mut layers = ctx
-            .data(|data| data.get_temp::<Vec<Layer>>(layers_key))
-            .unwrap_or_else(|| floor.seeded_layers(&model.phases, &phase, floor_type));
-        let seed_top = |phase: &str| {
-            let top = floor.snapshot_at(&model.phases, phase).and_then(|c| c.top_offset);
-            let effective = model.floor_top_offset_at(floor, Some(phase));
-            (top.is_some() || effective != floor.offset, effective)
-        };
-        let mut top = ctx.data(|data| data.get_temp::<(bool, f64)>(top_key)).unwrap_or_else(|| seed_top(&phase));
+        let mut phase = dialog.phase.clone();
+        let mut layers = dialog.layers.clone();
+        let mut top = dialog.top;
+        let mut framing = dialog.framing.clone();
+        let mut draft = dialog.draft.clone();
+        let mut regions = dialog.regions.clone();
+        let element = model.elements.get(id).cloned();
         let mut apply = false;
         let mut cancel = false;
         let mut phase_changed = false;
+        let mut previous_phase = String::new();
 
         // As Type Properties, it says how strong each material is while the project goes by priorities.
         let strong = model.material_priorities;
         // Modal, as Type Properties is: nothing outside it takes a click until it closes.
         let modal = Modal::new(UiId::unique(("floor-instance-composition-window", id)), t("Instance Floor Composition"))
             .icon(Icon::Floor)
-            .width(560.0 + if strong { typeprops::PRIORITY } else { 0.0 })
+            .width(630.0 + if strong { typeprops::PRIORITY } else { 0.0 })
             .show(ctx, |ui| {
                 crate::popup::body(ui, |ui| {
                     ui.label(RichText::new(tf("Floor ID: {}", &[&id.to_string()])).strong());
@@ -4217,7 +4793,7 @@ impl BimApp {
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.label(t("Apply from phase"));
-                        let previous = phase.clone();
+                        previous_phase = phase.clone();
                         egui::ComboBox::from_id_salt(("instance-composition-phase", id))
                             .selected_text(if phase.is_empty() { t("No phase") } else { phase.as_str() })
                             .show_ui(ui, |ui| {
@@ -4225,27 +4801,77 @@ impl BimApp {
                                     ui.selectable_value(&mut phase, candidate.clone(), candidate);
                                 }
                             });
-                        phase_changed = previous != phase;
+                        phase_changed = previous_phase != phase;
                     });
                     if phase_changed {
-                        // Switching the target phase starts from the composition effective there, not from unsaved edits
-                        // belonging to the previous phase.
-                        layers = floor.seeded_layers(&model.phases, &phase, floor_type);
-                        top = seed_top(&phase);
-                    }
-                    let is_custom = floor.compositions.iter().any(|c| c.phase == phase);
-                    ui.label(
-                        RichText::new(if is_custom {
-                            t("Instance-specific composition")
+                        // Whatever order the phases are visited in: the phase left
+                        // behind is held only where the designer changed it, and the
+                        // phase entered is seeded afresh from the phases edited so
+                        // far — a whole build-up marked demolished in an earlier one
+                        // leaves this list empty, for the designer to create the new
+                        // structure in, with no implicit structure seeded in its place.
+                        // A region being shown is left the same way and entered again
+                        // in the phase entered, where that region stands there; where
+                        // it does not, the whole element is shown instead.
+                        if let Some(key) = regions.key.clone() {
+                            regions.draft.leave(&previous_phase, &key, regions.own, layers.clone());
+                            let (seeded, top_offset, seeded_framing) = draft.enter(floor, &model.phases, &phase.clone(), floor_type);
+                            framing = seeded_framing;
+                            let effective_top = model.floor_top_offset_at(floor, Some(&phase));
+                            top = (top_offset.is_some(), top_offset.unwrap_or(effective_top));
+                            regions.element_seed = seeded.clone();
+                            let standing = element.as_ref().filter(|element| {
+                                bimcraft_core::room_outline::regions_at(model, element, Some(&phase))
+                                    .is_some_and(|regions| regions.iter().any(|region| key.matches(region)))
+                            });
+                            if let Some(element) = standing {
+                                let (own, seeded) =
+                                    regions.draft.enter(model, element, &phase, &key, &regions.element_seed.clone());
+                                regions.own = own;
+                                layers = seeded;
+                            } else {
+                                regions.key = None;
+                                layers = seeded;
+                            }
                         } else {
-                            t("Inherited from Floor Type until applied")
-                        })
-                        .small()
-                        .color(pal().muted),
-                    );
+                            draft.leave(FloorComposition {
+                                phase: previous_phase.clone(),
+                                layers: layers.clone(),
+                                top_offset: top.0.then_some(top.1),
+                                framing: framing.clone(),
+                            });
+                            let (seeded, top_offset, seeded_framing) = draft.enter(floor, &model.phases, &phase.clone(), floor_type);
+                            layers = seeded;
+                            framing = seeded_framing;
+                            let effective_top = model.floor_top_offset_at(floor, Some(&phase));
+                            top = (top_offset.is_some(), top_offset.unwrap_or(effective_top));
+                        }
+                    }
+
+                    let is_custom = floor.snapshot_at(&model.phases, &phase).is_some()
+                        || draft.edited_at_or_before(&model.phases, &phase)
+                        || draft.changed(&FloorComposition {
+                            phase: phase.clone(),
+                            layers: layers.clone(),
+                            top_offset: top.0.then_some(top.1),
+                            framing: framing.clone(),
+                        });
+                    if regions.key.is_none() {
+                        ui.label(
+                            RichText::new(if is_custom {
+                                t("Instance-specific composition")
+                            } else {
+                                t("Inherited from Floor Type until applied")
+                            })
+                            .small()
+                            .color(pal().muted),
+                        );
+                    }
                     ui.separator();
                     // The top's height over the level in this phase, as the project defines it: ceramic over an existing
                     // floor raises it, demolishing back to concrete lowers it. Unchecked, the floor's own offset stands.
+                    // The whole element's alone: a region has no top offset of its own.
+                    if regions.key.is_none() {
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut top.0, t("Top offset from level (mm)"));
                         ui.add_enabled(top.0, egui::DragValue::new(&mut top.1).speed(0.5).range(-5000.0..=5000.0));
@@ -4258,6 +4884,7 @@ impl BimApp {
                         }
                     });
                     ui.separator();
+                    }
                     if layers.is_empty() {
                         ui.label(t("No layers. Add a layer to define this floor build-up."));
                     }
@@ -4268,9 +4895,12 @@ impl BimApp {
                     // widths, the thickness field sized as there, and the actions as small buttons in
                     // one cell, so every control in a row stands on the same line.
                     let last = layers.len().saturating_sub(1);
+                    // A region using the element's composition shows it, uneditable,
+                    // until it is given its own above.
+                    ui.add_enabled_ui(regions.key.is_none() || regions.own, |ui| {
                     ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                         egui::Grid::new(("instance-floor-layers", id))
-                            .num_columns(if strong { 6 } else { 5 })
+                            .num_columns(if strong { 7 } else { 6 })
                             .striped(true)
                             .spacing(vec2(8.0, 4.0))
                             .show(ui, |ui| {
@@ -4280,6 +4910,7 @@ impl BimApp {
                                     ui.label(RichText::new(t("Priority")).color(pal().muted));
                                 }
                                 let thickness = ui.label(RichText::new(t("Thickness (mm)")).color(pal().muted));
+                                ui.label(RichText::new(t("New")).color(pal().muted));
                                 ui.label(RichText::new(t("Demolish")).color(pal().muted));
                                 ui.label("");
                                 ui.end_row();
@@ -4329,6 +4960,20 @@ impl BimApp {
                                             egui::DragValue::new(&mut layer.thickness).speed(0.5).range(0.0..=5000.0),
                                         )
                                         .labelled_by(thickness.id);
+                                        // New work beside work coming down: a layer laid in
+                                        // this phase is new here without the mark where none
+                                        // like it stood before; the mark is the designer's
+                                        // word where the build-up cannot tell.
+                                        let new = if layer.new {
+                                            RichText::new(t("New")).color(ui.visuals().error_fg_color).strong()
+                                        } else {
+                                            RichText::new(t("New")).color(pal().muted)
+                                        };
+                                        ui.push_id(("instance-floor-new", id, index), |ui| ui.checkbox(&mut layer.new, new))
+                                            .inner
+                                            .on_hover_text(t(
+                                                "New in this phase: shown in red here, existing work from the next phase. A layer laid where none like it stood is new without the mark",
+                                            ));
                                         // Marked demolished in this phase: the layer stays in the
                                         // build-up here, drawn red as demolished work, and the next
                                         // phase's composition no longer carries it.
@@ -4366,6 +5011,7 @@ impl BimApp {
                                 }
                             });
                     });
+                    });
                     if (remove.is_some() || move_up.is_some() || move_down.is_some())
                         && composition_act_once(ui.ctx(), "floor-composition-acted", id)
                     {
@@ -4380,11 +5026,29 @@ impl BimApp {
                         }
                     }
                     ui.horizontal(|ui| {
-                        if ui.button(t("Add Layer")).clicked() && composition_act_once(ui.ctx(), "floor-composition-acted", id) {
-                            let material = model.materials.keys().next().cloned().unwrap_or_else(|| "New Material".into());
-                            layers.push(Layer { function: Function::Finish, material, thickness: 10.0, ..Default::default() });
+                        if ui
+                            .add_enabled(regions.key.is_none() || regions.own, egui::Button::new(t("Add Layer")))
+                            .clicked()
+                            && composition_act_once(ui.ctx(), "floor-composition-acted", id)
+                        {
+                            if layers.is_empty() {
+                                // Nothing stands in this phase — the build-up was demolished in
+                                // an earlier one. The layer the designer creates here is the
+                                // new structure, theirs to give a material and a thickness,
+                                // in the geometry the floor already has.
+                                layers.push(Layer {
+                                    function: Function::Structure,
+                                    material: String::new(),
+                                    thickness: floor_type.thickness,
+                                    ..Default::default()
+                                });
+                            } else {
+                                let material = model.materials.keys().next().cloned().unwrap_or_else(|| "New Material".into());
+                                layers.push(Layer { function: Function::Finish, material, thickness: 10.0, ..Default::default() });
+                            }
                         }
-                        if ui.button(t("Restore Floor Type composition")).clicked()
+                        if regions.key.is_none()
+                            && ui.button(t("Restore Floor Type composition")).clicked()
                             && composition_act_once(ui.ctx(), "floor-composition-acted", id)
                         {
                             // The type's build-up as the editor seeds it, implicit structure and all.
@@ -4405,30 +5069,71 @@ impl BimApp {
                 crate::popup::footer(ui, |ui| {
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                         cancel = ui.button(t("Cancel")).clicked();
-                        apply = ui.add(crate::popup::primary(t("Apply to this phase"))).clicked();
+                        apply = ui.add(crate::popup::primary(t("Apply"))).clicked();
                     });
                 });
             });
         if modal.should_close() {
             cancel = true;
         }
-        open = open && !cancel;
-
-        if phase_changed {
-            ctx.data_mut(|data| data.insert_temp(phase_key, phase.clone()));
-        }
-        ctx.data_mut(|data| {
-            data.insert_temp(open_key, open && !cancel && !apply);
-            if open && !cancel && !apply {
-                data.insert_temp(phase_key, phase.clone());
-                data.insert_temp(layers_key, layers.clone());
-                data.insert_temp(top_key, top);
-            }
-        });
         if apply && !phase.is_empty() {
-            let top_offset = if top.0 { json!(top.1) } else { json!(null) };
-            self.run("floor_composition", json!({"id": id, "phase": phase, "layers": layers, "top_offset": top_offset}));
-            ctx.data_mut(|data| data.insert_temp(open_key, false));
+            // Every phase and region edited in this sitting, in phase order: the
+            // build-up demolished in Demolition and the new structure created in New
+            // Construction land together, and a region given its own composition in
+            // one phase and edited in another with them, in whatever order they were
+            // configured. A phase or region merely looked at is never written;
+            // nothing edited in a whole-element sitting, the phase shown is applied
+            // as before.
+            if let Some(key) = regions.key.clone() {
+                regions.draft.leave(&phase, &key, regions.own, layers.clone());
+            } else {
+                draft.leave(FloorComposition {
+                    phase: phase.clone(),
+                    layers: layers.clone(),
+                    top_offset: top.0.then_some(top.1),
+                    framing: framing.clone(),
+                });
+            }
+            let mut edited = draft.edited_in_phase_order(&model.phases);
+            let region_edits = regions.draft.edited_in_phase_order(&model.phases);
+            if edited.is_empty() && region_edits.is_empty() && regions.key.is_none() {
+                edited.push(FloorComposition {
+                    phase: phase.clone(),
+                    layers: layers.clone(),
+                    top_offset: top.0.then_some(top.1),
+                    framing: framing.clone(),
+                });
+            }
+            if let Some(why) = region_edit_refusal(model, &region_edits) {
+                self.status = Status { text: why, error: true, folders: Vec::new() };
+                if let (Some(key), Some(element)) = (regions.key.clone(), element.as_ref()) {
+                    let (own, seeded) = regions.draft.enter(model, element, &phase, &key, &regions.element_seed.clone());
+                    regions.own = own;
+                    layers = seeded;
+                } else {
+                    let (seeded, top_offset, seeded_framing) = draft.enter(floor, &model.phases, &phase.clone(), floor_type);
+                    layers = seeded;
+                    framing = seeded_framing;
+                    let effective_top = model.floor_top_offset_at(floor, Some(&phase));
+                    top = (top_offset.is_some(), top_offset.unwrap_or(effective_top));
+                }
+                apply = false;
+            } else {
+                for c in &edited {
+                    let top_offset = c.top_offset.map_or(json!(null), |v| json!(v));
+                    self.run("floor_composition", json!({"id": id, "phase": c.phase, "layers": c.layers, "top_offset": top_offset}));
+                }
+                self.run_region_edits(model, id, &region_edits);
+            }
+        }
+        if !cancel && !apply {
+            dialog.phase = phase;
+            dialog.layers = layers;
+            dialog.top = top;
+            dialog.framing = framing;
+            dialog.draft = draft;
+            dialog.regions = regions;
+            self.floor_composition_dialog = Some(dialog);
         }
     }
 
@@ -4446,7 +5151,8 @@ impl BimApp {
         // designer visits the phases; Apply writes the phases edited.
         let mut draft = WallCompositionDraft::default();
         let layers = draft.enter(wall, &model.phases, &phase, wall_type);
-        self.wall_composition_dialog = Some(WallCompositionDialog { id, phase, layers, draft });
+        let regions = RegionChoice::default();
+        self.wall_composition_dialog = Some(WallCompositionDialog { id, phase, layers, draft, regions });
     }
 
     /// A modal editor for one wall occurrence, as the floor's is: the command writes a
@@ -4470,6 +5176,8 @@ impl BimApp {
         let mut phase = dialog.phase.clone();
         let mut layers = dialog.layers.clone();
         let mut draft = dialog.draft.clone();
+        let mut regions = dialog.regions.clone();
+        let element = model.elements.get(id).cloned();
         let mut apply = false;
         let mut cancel = false;
         let mut phase_changed = false;
@@ -4503,22 +5211,48 @@ impl BimApp {
                         // behind is held only where the designer changed it, and the
                         // phase entered is seeded afresh from the phases edited so
                         // far — a finish marked demolished in an earlier one is not
-                        // in this list, and the structure stands in it.
-                        draft.leave(WallComposition::new(previous_phase.clone(), layers.clone()));
-                        layers = draft.enter(wall, &model.phases, &phase.clone(), wall_type);
+                        // in this list, and the structure stands in it. A stretch
+                        // being shown is left the same way and entered again in the
+                        // phase entered, where that stretch stands there; where it
+                        // does not, the whole wall is shown instead.
+                        if let Some(key) = regions.key.clone() {
+                            regions.draft.leave(&previous_phase, &key, regions.own, layers.clone());
+                            let seeded = draft.enter(wall, &model.phases, &phase.clone(), wall_type);
+                            regions.element_seed = seeded.clone();
+                            let standing = element.as_ref().filter(|element| {
+                                bimcraft_core::room_outline::regions_at(model, element, Some(&phase))
+                                    .is_some_and(|regions| regions.iter().any(|region| key.matches(region)))
+                            });
+                            if let Some(element) = standing {
+                                let (own, seeded) =
+                                    regions.draft.enter(model, element, &phase, &key, &regions.element_seed.clone());
+                                regions.own = own;
+                                layers = seeded;
+                            } else {
+                                regions.key = None;
+                                layers = seeded;
+                            }
+                        } else {
+                            draft.leave(WallComposition::new(previous_phase.clone(), layers.clone()));
+                            layers = draft.enter(wall, &model.phases, &phase.clone(), wall_type);
+                        }
                     }
+                    // The stretches the rooms of this phase cut the wall into, where
+
                     let is_custom = wall.snapshot_at(&model.phases, &phase).is_some()
                         || draft.edited_at_or_before(&model.phases, &phase)
                         || draft.changed(&WallComposition::new(phase.clone(), layers.clone()));
-                    ui.label(
-                        RichText::new(if is_custom {
-                            t("Instance-specific composition")
-                        } else {
-                            t("Inherited from Wall Type until applied")
-                        })
-                        .small()
-                        .color(pal().muted),
-                    );
+                    if regions.key.is_none() {
+                        ui.label(
+                            RichText::new(if is_custom {
+                                t("Instance-specific composition")
+                            } else {
+                                t("Inherited from Wall Type until applied")
+                            })
+                            .small()
+                            .color(pal().muted),
+                        );
+                    }
                     ui.separator();
                     ui.label(
                         RichText::new(t(
@@ -4535,6 +5269,7 @@ impl BimApp {
                     let mut move_up = None;
                     let mut move_down = None;
                     let last = layers.len().saturating_sub(1);
+                    ui.add_enabled_ui(regions.key.is_none() || regions.own, |ui| {
                     ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                         egui::Grid::new(("instance-wall-layers", id))
                             .num_columns(if strong { 7 } else { 6 })
@@ -4677,6 +5412,7 @@ impl BimApp {
                             }
                         });
                     });
+                    });
                     if (remove.is_some() || move_up.is_some() || move_down.is_some())
                         && composition_act_once(ui.ctx(), "wall-composition-acted", id)
                     {
@@ -4692,7 +5428,11 @@ impl BimApp {
                     }
                     ui.label(RichText::new(t("Interior")).small().color(pal().muted));
                     ui.horizontal(|ui| {
-                        if ui.button(t("Add Layer")).clicked() && composition_act_once(ui.ctx(), "wall-composition-acted", id) {
+                        if ui
+                            .add_enabled(regions.key.is_none() || regions.own, egui::Button::new(t("Add Layer")))
+                            .clicked()
+                            && composition_act_once(ui.ctx(), "wall-composition-acted", id)
+                        {
                             // A new finish is a cladding on the outside until the
                             // project says otherwise: it enters on the exterior side
                             // of the structure, not at the interior end of the list,
@@ -4701,7 +5441,8 @@ impl BimApp {
                             let at = layers.iter().position(|layer| layer.function == Function::Structure).unwrap_or(layers.len());
                             layers.insert(at, Layer { function: Function::Finish, material, thickness: 10.0, ..Default::default() });
                         }
-                        if ui.button(t("Restore Wall Type composition")).clicked()
+                        if regions.key.is_none()
+                            && ui.button(t("Restore Wall Type composition")).clicked()
                             && composition_act_once(ui.ctx(), "wall-composition-acted", id)
                         {
                             layers = if wall_type.layers.is_empty() {
@@ -4728,36 +5469,63 @@ impl BimApp {
             cancel = true;
         }
         if apply && !phase.is_empty() {
-            // Every phase edited in this sitting, in phase order: the finish
-            // demolished in Demolition and the one added in New Construction land
-            // together, in whatever order they were configured. A phase merely
-            // looked at is never written; nothing edited, the phase shown is
-            // applied as before.
-            draft.leave(WallComposition::new(phase.clone(), layers.clone()));
+            // Every phase and stretch edited in this sitting, in phase order: the
+            // finish demolished in Demolition and the one added in New Construction
+            // land together, and a stretch given its own composition in one phase
+            // and edited in another with them, in whatever order they were
+            // configured. A phase or stretch merely looked at is never written;
+            // nothing edited in a whole-wall sitting, the phase shown is applied as
+            // before.
+            if let Some(key) = regions.key.clone() {
+                regions.draft.leave(&phase, &key, regions.own, layers.clone());
+            } else {
+                draft.leave(WallComposition::new(phase.clone(), layers.clone()));
+            }
             let mut edited = draft.edited_in_phase_order(&model.phases);
-            if edited.is_empty() {
+            let region_edits = regions.draft.edited_in_phase_order(&model.phases);
+            if edited.is_empty() && region_edits.is_empty() && regions.key.is_none() {
                 edited.push(WallComposition::new(phase.clone(), layers.clone()));
             }
-            // A phase may be refused — its structure turned into a finish, say —
-            // and the phases before it must not land first, leaving the sitting
-            // half applied and its draft lost: every edited phase is checked
-            // before the first is written, and a refusal keeps the dialog open.
-            if let Some(why) = edited.iter().find_map(|c| wall.composition_refusal(wall_type, c)) {
+            // A phase may be refused — its structure turned into a finish, say, in
+            // the whole wall or in one stretch — and the phases before it must not
+            // land first, leaving the sitting half applied and its draft lost: every
+            // edited phase and stretch is checked before the first is written, and a
+            // refusal keeps the dialog open.
+            let refusal = edited
+                .iter()
+                .find_map(|c| wall.composition_refusal(wall_type, c))
+                .or_else(|| {
+                    region_edits.iter().find_map(|edit| {
+                        edit.layers.as_ref().and_then(|layers| {
+                            wall.composition_refusal(wall_type, &WallComposition::new(edit.phase.clone(), layers.clone()))
+                        })
+                    })
+                })
+                .or_else(|| region_edit_refusal(model, &region_edits));
+            if let Some(why) = refusal {
                 self.status = Status { text: why, error: true, folders: Vec::new() };
                 // Back into the phase shown, its edit held and its seed restored,
                 // so the sitting goes on from where it was refused.
-                layers = draft.enter(wall, &model.phases, &phase.clone(), wall_type);
+                if let (Some(key), Some(element)) = (regions.key.clone(), element.as_ref()) {
+                    let (own, seeded) = regions.draft.enter(model, element, &phase, &key, &regions.element_seed.clone());
+                    regions.own = own;
+                    layers = seeded;
+                } else {
+                    layers = draft.enter(wall, &model.phases, &phase.clone(), wall_type);
+                }
                 apply = false;
             } else {
                 for c in &edited {
                     self.run("wall_composition", json!({"id": id, "phase": c.phase, "layers": c.layers}));
                 }
+                self.run_region_edits(model, id, &region_edits);
             }
         }
         if !cancel && !apply {
             dialog.phase = phase;
             dialog.layers = layers;
             dialog.draft = draft;
+            dialog.regions = regions;
             self.wall_composition_dialog = Some(dialog);
         }
     }
@@ -5065,6 +5833,7 @@ impl BimApp {
         // order the designer visits the phases; Apply writes the phases edited.
         let mut draft = CeilingCompositionDraft::default();
         let (layers, bottom_offset, grid) = draft.enter(ceiling, &model.phases, &phase, ceiling_type);
+        let regions = RegionChoice::default();
         self.ceiling_composition_dialog = Some(CeilingCompositionDialog {
             id,
             phase,
@@ -5072,6 +5841,7 @@ impl BimApp {
             bottom: (bottom_offset.is_some(), bottom_offset.unwrap_or(ceiling.offset)),
             grid: (grid.is_some(), grid.unwrap_or(ceiling_type.grid)),
             draft,
+            regions,
         });
     }
 
@@ -5093,6 +5863,8 @@ impl BimApp {
         let mut bottom = dialog.bottom;
         let mut grid = dialog.grid;
         let mut draft = dialog.draft.clone();
+        let mut regions = dialog.regions.clone();
+        let element = model.elements.get(id).cloned();
         let mut apply = false;
         let mut cancel = false;
         let mut phase_changed = false;
@@ -5103,7 +5875,7 @@ impl BimApp {
         // Modal, as Type Properties is: nothing outside it takes a click until it closes.
         let modal = Modal::new(UiId::unique(("ceiling-instance-composition-window", id)), t("Instance Ceiling Composition"))
             .icon(Icon::Ceiling)
-            .width(560.0 + if strong { typeprops::PRIORITY } else { 0.0 })
+            .width(630.0 + if strong { typeprops::PRIORITY } else { 0.0 })
             .show(ctx, |ui| {
                 crate::popup::body(ui, |ui| {
                     ui.label(RichText::new(tf("Ceiling ID: {}", &[&id.to_string()])).strong());
@@ -5128,17 +5900,42 @@ impl BimApp {
                         // far — a whole build-up marked demolished in an earlier one
                         // leaves this list empty, for the designer to create the new
                         // structure in, with no implicit structure seeded in its place.
-                        draft.leave(CeilingComposition {
-                            phase: previous_phase.clone(),
-                            layers: layers.clone(),
-                            bottom_offset: bottom.0.then_some(bottom.1),
-                            grid: grid.0.then_some(grid.1),
-                        });
-                        let (seeded, bottom_offset, tile_grid) = draft.enter(ceiling, &model.phases, &phase.clone(), ceiling_type);
-                        layers = seeded;
-                        bottom = (bottom_offset.is_some(), bottom_offset.unwrap_or(ceiling.offset));
-                        grid = (tile_grid.is_some(), tile_grid.unwrap_or(ceiling_type.grid));
+                        // A region being shown is left the same way and entered again
+                        // in the phase entered, where that region stands there; where
+                        // it does not, the whole ceiling is shown instead.
+                        if let Some(key) = regions.key.clone() {
+                            regions.draft.leave(&previous_phase, &key, regions.own, layers.clone());
+                            let (seeded, bottom_offset, tile_grid) = draft.enter(ceiling, &model.phases, &phase.clone(), ceiling_type);
+                            bottom = (bottom_offset.is_some(), bottom_offset.unwrap_or(ceiling.offset));
+                            grid = (tile_grid.is_some(), tile_grid.unwrap_or(ceiling_type.grid));
+                            regions.element_seed = seeded.clone();
+                            let standing = element.as_ref().filter(|element| {
+                                bimcraft_core::room_outline::regions_at(model, element, Some(&phase))
+                                    .is_some_and(|regions| regions.iter().any(|region| key.matches(region)))
+                            });
+                            if let Some(element) = standing {
+                                let (own, seeded) =
+                                    regions.draft.enter(model, element, &phase, &key, &regions.element_seed.clone());
+                                regions.own = own;
+                                layers = seeded;
+                            } else {
+                                regions.key = None;
+                                layers = seeded;
+                            }
+                        } else {
+                            draft.leave(CeilingComposition {
+                                phase: previous_phase.clone(),
+                                layers: layers.clone(),
+                                bottom_offset: bottom.0.then_some(bottom.1),
+                                grid: grid.0.then_some(grid.1),
+                            });
+                            let (seeded, bottom_offset, tile_grid) = draft.enter(ceiling, &model.phases, &phase.clone(), ceiling_type);
+                            layers = seeded;
+                            bottom = (bottom_offset.is_some(), bottom_offset.unwrap_or(ceiling.offset));
+                            grid = (tile_grid.is_some(), tile_grid.unwrap_or(ceiling_type.grid));
+                        }
                     }
+
                     let is_custom = ceiling.snapshot_at(&model.phases, &phase).is_some()
                         || draft.edited_at_or_before(&model.phases, &phase)
                         || draft.changed(&CeilingComposition {
@@ -5147,18 +5944,22 @@ impl BimApp {
                             bottom_offset: bottom.0.then_some(bottom.1),
                             grid: grid.0.then_some(grid.1),
                         });
-                    ui.label(
-                        RichText::new(if is_custom {
-                            t("Instance-specific composition")
-                        } else {
-                            t("Inherited from Ceiling Type until applied")
-                        })
-                        .small()
-                        .color(pal().muted),
-                    );
+                    if regions.key.is_none() {
+                        ui.label(
+                            RichText::new(if is_custom {
+                                t("Instance-specific composition")
+                            } else {
+                                t("Inherited from Ceiling Type until applied")
+                            })
+                            .small()
+                            .color(pal().muted),
+                        );
+                    }
                     ui.separator();
                     // The finished underside's height over the level in this phase: a lining added below lowers
                     // it, demolishing back to the structure raises it. Unchecked, the ceiling's own offset stands.
+                    // The whole ceiling's alone, as its tile grid: a region has neither of its own.
+                    if regions.key.is_none() {
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut bottom.0, t("Bottom offset from level (mm)"));
                         ui.add_enabled(bottom.0, egui::DragValue::new(&mut bottom.1).speed(0.5).range(-5000.0..=5000.0));
@@ -5182,6 +5983,7 @@ impl BimApp {
                         }
                     });
                     ui.separator();
+                    }
                     if layers.is_empty() {
                         ui.label(t("No layers. Add a layer to define this ceiling build-up."));
                     }
@@ -5192,9 +5994,10 @@ impl BimApp {
                     // widths, the thickness field sized as there, and the actions as small buttons in
                     // one cell, so every control in a row stands on the same line.
                     let last = layers.len().saturating_sub(1);
+                    ui.add_enabled_ui(regions.key.is_none() || regions.own, |ui| {
                     ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                         egui::Grid::new(("instance-ceiling-layers", id))
-                            .num_columns(if strong { 6 } else { 5 })
+                            .num_columns(if strong { 7 } else { 6 })
                             .striped(true)
                             .spacing(vec2(8.0, 4.0))
                             .show(ui, |ui| {
@@ -5204,6 +6007,7 @@ impl BimApp {
                                     ui.label(RichText::new(t("Priority")).color(pal().muted));
                                 }
                                 let thickness = ui.label(RichText::new(t("Thickness (mm)")).color(pal().muted));
+                                ui.label(RichText::new(t("New")).color(pal().muted));
                                 ui.label(RichText::new(t("Demolish")).color(pal().muted));
                                 ui.label("");
                                 ui.end_row();
@@ -5249,10 +6053,24 @@ impl BimApp {
                                             typeprops::priority_label(ui, model, &layer.material, bimcraft_core::priority::UNSET);
                                         }
                                         ui.add_sized(
-                                            [70.0, 20.0],
+                                            [70.0, ui.spacing().interact_size.y],
                                             egui::DragValue::new(&mut layer.thickness).speed(0.5).range(0.0..=5000.0),
                                         )
                                         .labelled_by(thickness.id);
+                                        // New work beside work coming down: a layer laid in
+                                        // this phase is new here without the mark where none
+                                        // like it stood before; the mark is the designer's
+                                        // word where the build-up cannot tell.
+                                        let new = if layer.new {
+                                            RichText::new(t("New")).color(ui.visuals().error_fg_color).strong()
+                                        } else {
+                                            RichText::new(t("New")).color(pal().muted)
+                                        };
+                                        ui.push_id(("instance-ceiling-new", id, index), |ui| ui.checkbox(&mut layer.new, new))
+                                            .inner
+                                            .on_hover_text(t(
+                                                "New in this phase: shown in red here, existing work from the next phase. A layer laid where none like it stood is new without the mark",
+                                            ));
                                         // Marked demolished in this phase: the layer stays in the
                                         // build-up here, drawn red as demolished work, and the next
                                         // phase's composition no longer carries it.
@@ -5290,6 +6108,7 @@ impl BimApp {
                                 }
                             });
                     });
+                    });
                     if let Some(index) = remove.filter(|i| *i < layers.len()) {
                         layers.remove(index);
                     }
@@ -5300,7 +6119,7 @@ impl BimApp {
                         layers.swap(index, index + 1);
                     }
                     ui.horizontal(|ui| {
-                        if ui.button(t("Add Layer")).clicked() {
+                        if ui.add_enabled(regions.key.is_none() || regions.own, egui::Button::new(t("Add Layer"))).clicked() {
                             if layers.is_empty() {
                                 // Nothing stands in this phase — the build-up was demolished in
                                 // an earlier one. The layer the designer creates here is the
@@ -5316,7 +6135,7 @@ impl BimApp {
                                 layers.push(Layer { function: Function::Finish, material, thickness: 10.0, ..Default::default() });
                             }
                         }
-                        if ui.button(t("Restore Ceiling Type composition")).clicked() {
+                        if regions.key.is_none() && ui.button(t("Restore Ceiling Type composition")).clicked() {
                             // The type's build-up as the editor seeds it, implicit structure and all.
                             layers = if ceiling_type.layers.is_empty() {
                                 vec![Layer {
@@ -5344,19 +6163,26 @@ impl BimApp {
             cancel = true;
         }
         if apply && !phase.is_empty() {
-            // Every phase edited in this sitting, in phase order: the demolition
-            // marked in Demolition and the new structure created in New Construction
-            // land together, in whatever order they were configured. A phase merely
-            // looked at is never written; nothing edited, the phase shown is applied
+            // Every phase and region edited in this sitting, in phase order: the
+            // demolition marked in Demolition and the new structure created in New
+            // Construction land together, and a region given its own composition in
+            // one phase and edited in another with them, in whatever order they were
+            // configured. A phase or region merely looked at is never written;
+            // nothing edited in a whole-ceiling sitting, the phase shown is applied
             // as before.
-            draft.leave(CeilingComposition {
-                phase: phase.clone(),
-                layers: layers.clone(),
-                bottom_offset: bottom.0.then_some(bottom.1),
-                grid: grid.0.then_some(grid.1),
-            });
+            if let Some(key) = regions.key.clone() {
+                regions.draft.leave(&phase, &key, regions.own, layers.clone());
+            } else {
+                draft.leave(CeilingComposition {
+                    phase: phase.clone(),
+                    layers: layers.clone(),
+                    bottom_offset: bottom.0.then_some(bottom.1),
+                    grid: grid.0.then_some(grid.1),
+                });
+            }
             let mut edited = draft.edited_in_phase_order(&model.phases);
-            if edited.is_empty() {
+            let region_edits = regions.draft.edited_in_phase_order(&model.phases);
+            if edited.is_empty() && region_edits.is_empty() && regions.key.is_none() {
                 edited.push(CeilingComposition {
                     phase: phase.clone(),
                     layers: layers.clone(),
@@ -5364,13 +6190,29 @@ impl BimApp {
                     grid: grid.0.then_some(grid.1),
                 });
             }
-            for c in &edited {
-                let bottom_offset = c.bottom_offset.map_or(json!(null), |v| json!(v));
-                let grid_value = c.grid.map_or(json!(null), |v| json!(v));
-                self.run(
-                    "ceiling_composition",
-                    json!({"id": id, "phase": c.phase, "layers": c.layers, "bottom_offset": bottom_offset, "grid": grid_value}),
-                );
+            if let Some(why) = region_edit_refusal(model, &region_edits) {
+                self.status = Status { text: why, error: true, folders: Vec::new() };
+                if let (Some(key), Some(element)) = (regions.key.clone(), element.as_ref()) {
+                    let (own, seeded) = regions.draft.enter(model, element, &phase, &key, &regions.element_seed.clone());
+                    regions.own = own;
+                    layers = seeded;
+                } else {
+                    let (seeded, bottom_offset, tile_grid) = draft.enter(ceiling, &model.phases, &phase.clone(), ceiling_type);
+                    layers = seeded;
+                    bottom = (bottom_offset.is_some(), bottom_offset.unwrap_or(ceiling.offset));
+                    grid = (tile_grid.is_some(), tile_grid.unwrap_or(ceiling_type.grid));
+                }
+                apply = false;
+            } else {
+                for c in &edited {
+                    let bottom_offset = c.bottom_offset.map_or(json!(null), |v| json!(v));
+                    let grid_value = c.grid.map_or(json!(null), |v| json!(v));
+                    self.run(
+                        "ceiling_composition",
+                        json!({"id": id, "phase": c.phase, "layers": c.layers, "bottom_offset": bottom_offset, "grid": grid_value}),
+                    );
+                }
+                self.run_region_edits(model, id, &region_edits);
             }
         }
         if !cancel && !apply {
@@ -5379,6 +6221,7 @@ impl BimApp {
             dialog.bottom = bottom;
             dialog.grid = grid;
             dialog.draft = draft;
+            dialog.regions = regions;
             self.ceiling_composition_dialog = Some(dialog);
         }
     }
