@@ -207,6 +207,13 @@ pub fn is_default_overrides(o: &BTreeMap<Status, Override>) -> bool {
     *o == default_overrides()
 }
 
+/// Whether `o` is what a new project starts with ([`overrides`]): IFC leaves
+/// those out, as a project read from IFC starts with them, and writes any
+/// other set — the older pair included — as the project's own.
+pub fn is_new_project_overrides(o: &BTreeMap<Status, Override>) -> bool {
+    *o == overrides()
+}
+
 /// Where phase `name` stands in the project's order.
 pub fn index(m: &Model, name: &str) -> Option<usize> {
     m.phases.iter().position(|p| p == name)
@@ -2135,7 +2142,7 @@ mod tests {
         let ty = &s.model.types.ceiling[&c.type_name];
         // No snapshot: the factory type holds only its thickness, seeded as Edit Type
         // shows it, one structure layer of no material.
-        let seeded = c.seeded_layers(&s.model.phases, "New Construction", &ty);
+        let seeded = c.seeded_layers(&s.model.phases, "New Construction", ty);
         assert_eq!(seeded.len(), 1, "seeded from the type: {seeded:?}");
         assert_eq!(seeded[0].function, Function::Structure);
         assert!(seeded[0].material.is_empty() && seeded[0].thickness == ty.thickness);

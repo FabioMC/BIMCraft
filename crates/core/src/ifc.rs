@@ -4435,14 +4435,14 @@ pub(crate) fn export_with(m: &Model, reference_rooms: bool, at: Origin, schema: 
     // ponytail: JSON inside an IfcText, which only BIMCraft reads; IfcComplexProperty records if another tool needs them.
     let changed = [
         (ui_msg!("Phase Filters"), !phasing::is_default_filters(&m.phase_filters), serde_json::to_string(&m.phase_filters)),
-        ("Phase Overrides", !phasing::is_default_overrides(&m.phase_overrides), serde_json::to_string(&m.phase_overrides)),
+        ("Phase Overrides", !phasing::is_new_project_overrides(&m.phase_overrides), serde_json::to_string(&m.phase_overrides)),
         ("Design Option Sets", !m.option_sets.is_empty(), serde_json::to_string(&m.option_sets)),
     ];
     let own = (phasing::phases(m.language), phasing::filters(m.language));
     let used = phasing::any(m)
         || m.phases != own.0
         || m.phase_filters != own.1
-        || !phasing::is_default_overrides(&m.phase_overrides)
+        || !phasing::is_new_project_overrides(&m.phase_overrides)
         || !m.option_sets.is_empty();
     if used {
         let phases: Vec<String> = m.phases.iter().map(|p| format!("IFCTEXT({})", s(p))).collect();
