@@ -176,9 +176,11 @@ impl<'a> Rooms<'a> {
         // construction over the same ground are each the room of their phase.
         // Reading every room in every phase left the new room redundant with
         // the demolished one, as a demolished door or window once stood in
-        // every phase. No phase asked reads as it always has.
-        if let Some(name) = phase
-            && let Some(at_phase) = crate::phasing::index(self.m, name)
+        // every phase. No phase asked is the last phase, as everywhere a
+        // composition is read with none: a room demolished before it bounds
+        // nothing there, and does not take the new room's space there.
+        let at_phase = phase.map_or_else(|| self.m.phases.len().checked_sub(1), |name| crate::phasing::index(self.m, name));
+        if let Some(at_phase) = at_phase
             && let Some(id) = self.placed(r.level).iter().find(|(_, o)| std::ptr::eq(*o, r)).map(|(id, _)| *id)
             && self.m.elements.get(id).is_some_and(|e| !crate::phasing::standing(self.m, e, at_phase))
         {
@@ -204,7 +206,10 @@ impl<'a> Rooms<'a> {
         let rooms = self.placed(r.level);
         let me = rooms.iter().find(|(_, o)| std::ptr::eq(*o, r)).map(|(id, _)| *id);
         let m = self.m;
-        let at_phase = phase.and_then(|name| crate::phasing::index(m, name));
+        // No phase asked is the last phase: only a room standing there takes
+        // the space there, so a demolished room never makes the new room
+        // over its ground redundant in a reading with no phase of its own.
+        let at_phase = phase.map_or_else(|| m.phases.len().checked_sub(1), |name| crate::phasing::index(m, name));
         // A point out of the region's box isn't in it.
         let b = geom::ring_box(&g.outer, 1.0);
         rooms

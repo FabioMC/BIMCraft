@@ -1201,3 +1201,90 @@ fn a_separator_meets_the_finished_face_of_the_walls_layers_in_the_phase() {
     near(&surface(&mut s, east, "New Construction", "floor")["area_m2"], 30.81);
     assert_eq!(regions(&mut s, floor, "New Construction").len(), 3);
 }
+
+#[test]
+fn a_floor_drawn_on_another_level_at_the_rooms_base_is_part_of_its_floor() {
+    // The bedroom's west strip drawn on the yard level, offset up to the
+    // house level: reading only the floor's own level's rooms left that
+    // strip out of the division, a tooth of wood standing in the room and
+    // its area missing from the room's floor.
+    let mut s = Session::new();
+    run(&mut s, "level", json!({"name": "House", "elevation": 2200}));
+    run(&mut s, "wall", json!({"points": [[0, 0], [8000, 0], [8000, 6000], [0, 6000]], "closed": true, "level": "House"}));
+    let west = id(&run(&mut s, "floor", json!({"boundary": [[0, 0], [2000, 0], [2000, 6000], [0, 6000]], "offset": 2200})));
+    let east = id(&run(&mut s, "floor", json!({"boundary": [[2000, 0], [8000, 0], [8000, 6000], [2000, 6000]], "level": "House"})));
+    for floor in [west, east] {
+        run(&mut s, "floor_composition", json!({"id": floor, "phase": "Existing", "layers": wood()}));
+    }
+    let room = id(&run(&mut s, "room", json!({"point": [4000, 3000], "name": "Bedroom", "level": "House"})));
+    let floors: Vec<Value> = finishes(&mut s, room, "Existing").into_iter().filter(|x| x["surface"] == "floor").collect();
+    assert_eq!(floors.len(), 2, "both parts of the room's floor: {floors:?}");
+    // Editing one part unifies the whole room, the strip included.
+    run(
+        &mut s,
+        "room_finishes",
+        json!({"id": room, "phase": "Existing",
+               "edits": [{"element": east, "surface": "floor", "layers": ceramic()}]}),
+    );
+    for part in finishes(&mut s, room, "Existing").into_iter().filter(|x| x["surface"] == "floor") {
+        assert_eq!(part["layers"][0]["material"], "Ceramic tile", "{part}");
+    }
+}
+
+#[test]
+fn a_ceiling_drawn_on_another_level_at_the_rooms_top_is_part_of_its_ceiling() {
+    let mut s = Session::new();
+    run(&mut s, "level", json!({"name": "House", "elevation": 2200}));
+    run(&mut s, "wall", json!({"points": [[0, 0], [8000, 0], [8000, 6000], [0, 6000]], "closed": true, "level": "House"}));
+    let room = id(&run(&mut s, "room", json!({"point": [4000, 3000], "name": "Bedroom", "level": "House"})));
+    // The room's top: 2200 + 2500 where no level above bounds it.
+    let west = id(&run(&mut s, "ceiling", json!({"boundary": [[0, 0], [2000, 0], [2000, 6000], [0, 6000]], "offset": 4700})));
+    let east = id(&run(
+        &mut s,
+        "ceiling",
+        json!({"boundary": [[2000, 0], [8000, 0], [8000, 6000], [2000, 6000]], "level": "House", "offset": 2500}),
+    ));
+    let ceilings: Vec<Value> = finishes(&mut s, room, "Existing").into_iter().filter(|x| x["surface"] == "ceiling").collect();
+    assert_eq!(ceilings.len(), 2, "both parts of the room's ceiling: {ceilings:?}");
+    assert!(ceilings.iter().any(|x| x["element"] == west));
+    assert!(ceilings.iter().any(|x| x["element"] == east));
+}
+
+#[test]
+fn a_separator_beside_a_corner_stays_on_the_line_drawn() {
+    // The connector joining the separator's end to the corner beside it is
+    // a short segment of its own: the separator itself, and the floor cut
+    // along it, stay on the line drawn instead of slanting to that corner.
+    let mut s = Session::new();
+    run(&mut s, "wall", json!({"points": [[0, 0], [12000, 0], [12000, 8000], [6150, 8000]]}));
+    run(&mut s, "wall", json!({"points": [[5850, 8000], [0, 8000], [0, 0]]}));
+    let floor = id(&run(&mut s, "floor", json!({"boundary": [[0, 0], [12000, 0], [12000, 8000], [0, 8000]]})));
+    run(&mut s, "room_separator", json!({"points": [[6000, 150], [6000, 7700]]}));
+    let west = id(&run(&mut s, "room", json!({"point": [3000, 4000], "name": "Yard west"})));
+    run(&mut s, "room_outline", json!({"id": floor, "phase": "Existing", "regions": true}));
+    let region = region_of(&mut s, floor, "Existing", west);
+    let boundary = region["boundary"].as_array().unwrap_or_else(|| panic!("no boundary in {region}"));
+    for point in boundary {
+        let (x, y) = (point[0].as_f64().unwrap(), point[1].as_f64().unwrap());
+        assert!(!(5800.0 < x && x < 6000.0 && y < 7000.0), "the cut slants to ({x}, {y}): {region}");
+    }
+}
+
+#[test]
+fn a_demolished_room_does_not_take_the_new_rooms_space_with_no_phase_asked() {
+    // Readings with no phase of their own — properties, schedules, the
+    // plan's redundant mark — read the last phase: the demolished room
+    // bounds nothing there and the new room over its ground is bounded.
+    let mut s = Session::new();
+    let (_floor, living, _bath) = slab(&mut s);
+    run(&mut s, "renovation", json!({"status": "demolished", "ids": [living]}));
+    run(&mut s, "phase", json!({"now": "New Construction"}));
+    let new_room = id(&run(&mut s, "room", json!({"point": [2000, 3000], "name": "Living new"})));
+    let rooms = crate::rooms::Rooms::new(&s.model);
+    let element = |room: u64| match s.model.elements.get(room) {
+        Some(Element::Room(r)) => r,
+        _ => panic!("no room {room}"),
+    };
+    assert!(rooms.region(element(new_room)).is_some(), "the new room is bounded with no phase asked");
+    assert!(rooms.region(element(living)).is_none(), "the demolished room bounds nothing in the last phase");
+}

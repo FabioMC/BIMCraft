@@ -7827,7 +7827,7 @@ fn plan_raw_with_shapes(
             Some(k) => (k.at(m.room_area).cloned(), false),
             // Two rooms can't share a space: the one placed later is left unbounded, Revit's redundant room.
             None => match rooms.loop_at_in_phase(r.level, m.room_area, r.point, look.phase()) {
-                Some(g) if rooms.before(r, &g).is_some() => (None, true),
+                Some(g) if rooms.before_in_phase(r, &g, look.phase()).is_some() => (None, true),
                 g => (g, false),
             },
         };

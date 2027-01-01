@@ -258,7 +258,6 @@ struct RoomInView {
     label: String,
     status: bimcraft_core::phasing::Status,
     boundary: Option<bimcraft_core::geom::Region>,
-    point: bimcraft_core::geom::P2,
 }
 
 /// Whether plan point `p` lies in crop `crop`, its edges counting.
@@ -4479,7 +4478,7 @@ impl BimApp {
                     let boundary = room_in_plan(model, level, crop, *id, room, phase)?;
                     let name = if room.name.trim().is_empty() { t("Room").to_string() } else { room.name.clone() };
                     let label = if room.number.trim().is_empty() { name } else { format!("{name} {}", room.number) };
-                    Some(RoomInView { id: *id, label, status, boundary, point: room.point })
+                    Some(RoomInView { id: *id, label, status, boundary })
                 }
                 _ => None,
             })
@@ -4545,7 +4544,6 @@ impl BimApp {
         let Some(mut dialog) = self.room_finishes_dialog.take() else { return };
         let mut apply = false;
         let mut cancel = false;
-        let mut open = true;
         // A room picked in the combo is taken up after the window is drawn:
         // the boundary and surfaces are read for the room the frame began
         // with, and changing it under them mid-frame would leave the columns
@@ -4581,37 +4579,32 @@ impl BimApp {
             room_surface_leave(&mut dialog);
             dialog.surface = None;
         }
+        // Floor and ceiling first, the easier surfaces: wall, column and
+        // beam faces follow once these stand. The note at the top of the
+        // screen says so, and no other surface is listed meanwhile.
         let surfaces = match &current {
-            Some(room) if closed => bimcraft_core::room_outline::room_surfaces(model, room.id, &dialog.phase),
+            Some(room) if closed => bimcraft_core::room_outline::room_surfaces(model, room.id, &dialog.phase)
+                .into_iter()
+                .filter(|surface| matches!(surface.kind, RoomSurfaceKind::Floor | RoomSurfaceKind::Ceiling))
+                .collect(),
             _ => Vec::new(),
         };
-        // Compact, and never larger than the screen: the designer watches
-        // the room and the surface light in the view behind it, so the
-        // window must leave the project in sight, not cover it. The old
-        // 1280 default stretched over nearly the whole screen.
-        // No more than a quarter of the screen: half its width by half its
-        // height, so the project and the mark in it stay in sight beside
-        // the screen, not under it. The columns scroll in themselves.
-        let screen = ctx.content_rect().size();
-        let max_width = (screen.x / 2.0).max(320.0);
-        let max_height = (screen.y / 2.0).max(300.0);
-        let want_width = max_width;
-        egui::Window::new(t("Room Merge & Cut"))
-            .id(UiId::unique("room-merge-cut-window"))
-            .open(&mut open)
-            .default_size(vec2(want_width, max_height))
-            .min_size(vec2(520.0_f32.min(max_width), 360.0_f32.min(max_height)))
-            .max_size(vec2(max_width, max_height))
-            .frame(crate::popup::studio_frame(ctx))
+        // Modal, as the Edit Instance Composition dialogs are, and the
+        // same size: nothing outside it takes a click until it closes, so
+        // the perimeter is drawn in the view before it opens or after it
+        // closes, and the surface lit behind it is seen, not clicked.
+        let modal = Modal::new(UiId::unique("room-merge-cut-window"), t("Room Merge & Cut"))
+            .icon(Icon::RoomMergeCut)
+            .width(630.0 + if strong { typeprops::PRIORITY } else { 0.0 })
+            .over_the_window()
             .show(ctx, |ui| {
-                // The lettering and buttons of the Edit Instance Composition
-                // dialogs, which are modal and this window cannot be: it stays
-                // open while the perimeter is drawn in the view behind it.
-                ui.visuals_mut().widgets.inactive.weak_bg_fill = pal().surface;
-                ui.visuals_mut().selection.stroke.color = pal().accent_ink;
-                ui.spacing_mut().interact_size.y = 32.0;
-                ui.spacing_mut().button_padding = vec2(11.0, 6.0);
-                crate::style::dialog_scrollbars(ui);
+                crate::popup::body(ui, |ui| {
+                    ui.label(
+                        RichText::new(t("Note: This is a development feature. Only floor and ceiling is working at this moment."))
+                            .strong()
+                            .color(ui.visuals().error_fg_color),
+                    );
+                    ui.separator();
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(tf("View: {}", &[&view_title])).strong());
                     ui.separator();
@@ -4647,12 +4640,12 @@ impl BimApp {
                 // itself, so the window stays the size it opened and the
                 // footer below is always in sight.
                 ui.add_enabled_ui(in_plan, |ui| {
-                        ui.horizontal_top(|ui| {
+                        ui.vertical(|ui| {
                             // Rooms: the rooms and open areas of the view on
                             // screen, and no others, with step 1 — the area and
                             // its perimeter — under the list, in this column.
                             ui.vertical(|ui| {
-                                ui.set_width((ui.available_width() * 0.42).clamp(220.0, 300.0));
+                                ui.set_width(ui.available_width());
                                 ui.label(RichText::new(t("Rooms")).strong());
                                 ui.label(RichText::new(tf("in {}", &[&view_title])).small().color(pal().muted));
                                 // The rooms of this view alone, in a combo as the
@@ -4685,103 +4678,38 @@ impl BimApp {
                                 {
                                     pending_room = Some(room);
                                 }
-                                ui.separator();
-                                    ui.label(RichText::new(t("Check the area and its perimeter")).strong());
-                                    if !in_plan {
-                                        ui.label(t(
-                                            "Open a floor plan: the area is checked in the floor plan, where the room is demarcated.",
-                                        ));
-                                        return;
-                                    }
-                                    match &current {
+                                if !in_plan {
+                                    return;
+                                }
+                                if let Some(room) = &current {
+                                    let status = match room.status {
+                                        bimcraft_core::phasing::Status::New => t("new in this phase"),
+                                        bimcraft_core::phasing::Status::Existing => t("existing in this phase"),
+                                        bimcraft_core::phasing::Status::Demolished => t("demolished in this phase"),
+                                        bimcraft_core::phasing::Status::Temporary => t("made and demolished in this phase"),
+                                    };
+                                    ui.label(tf("{} — {}, in {}", &[&room.label, status, &dialog.phase]));
+                                    match &room.boundary {
+                                        Some(region) => {
+                                            let (area, unit) = model.area(region.area().max(0.0));
+                                            let area = format!("{area:.2} {unit}");
+                                            let perimeter = model.length(region.perimeter());
+                                            ui.label(
+                                                RichText::new(tf(
+                                                    "Boundary closed in {}: area {}, perimeter {}. It is demarcated in the view.",
+                                                    &[&dialog.phase, &area, &perimeter],
+                                                ))
+                                                .strong(),
+                                            );
+                                        }
                                         None => {
-                                            ui.label(t(
-                                                "Pick a room of this view above. A demolished room is demolished with its walls and keeps its original area; a new room is placed with the Room tool, inside limits the Room Separator tool drew, in the new construction — then it is picked here.",
-                                            ));
-                                        }
-                                        Some(room) => {
-                                            let status = match room.status {
-                                                bimcraft_core::phasing::Status::New => t("new in this phase"),
-                                                bimcraft_core::phasing::Status::Existing => t("existing in this phase"),
-                                                bimcraft_core::phasing::Status::Demolished => t("demolished in this phase"),
-                                                bimcraft_core::phasing::Status::Temporary => t("made and demolished in this phase"),
-                                            };
-                                            ui.label(tf("{} — {}, in {}", &[&room.label, status, &dialog.phase]));
-                                            match &room.boundary {
-                                                Some(region) => {
-                                                    let (area, unit) = model.area(region.area().max(0.0));
-                                                    let area = format!("{area:.2} {unit}");
-                                                    let perimeter = model.length(region.perimeter());
-                                                    ui.label(
-                                                        RichText::new(tf(
-                                                            "Boundary closed in {}: area {}, perimeter {}. It is demarcated in the view.",
-                                                            &[&dialog.phase, &area, &perimeter],
-                                                        ))
-                                                        .strong(),
-                                                    );
-                                                    ui.label(
-                                                        RichText::new(t(
-                                                            "To alter the perimeter, draw or move a Room Separator, or move a wall, in the view with its own tool: the room follows its limits, and the boundary is read again here as it changes.",
-                                                        ))
-                                                        .small()
-                                                        .color(pal().muted),
-                                                    );
-                                                }
-                                                None => {
-                                                    ui.label(
-                                                        RichText::new(tf("No boundary closes this room in {}.", &[&dialog.phase]))
-                                                            .strong()
-                                                            .color(ui.visuals().error_fg_color),
-                                                    );
-                                                    // Exactly what is missing, as far as it can be told:
-                                                    // another room already in the space, the room
-                                                    // demolished with its walls, or no closed loop
-                                                    // of walls and separators round its point.
-                                                    let occupying = rooms.iter().find(|other| {
-                                                        other.id != room.id
-                                                            && other
-                                                                .boundary
-                                                                .as_ref()
-                                                                .is_some_and(|region| {
-                                                                    bimcraft_core::model::region_holds(region, room.point)
-                                                                })
-                                                    });
-                                                    if let Some(other) = occupying {
-                                                        ui.label(tf(
-                                                            "{} already occupies this space in {}: two rooms cannot share one area. Move this room's point into its own area, or delimit its area with the Room Separator tool and place the room inside it with the Room tool, in the view.",
-                                                            &[&other.label, &dialog.phase],
-                                                        ));
-                                                    } else if matches!(
-                                                        room.status,
-                                                        bimcraft_core::phasing::Status::Demolished
-                                                            | bimcraft_core::phasing::Status::Temporary
-                                                    ) {
-                                                        ui.label(t(
-                                                            "The room is demolished in this phase, with its walls, and keeps its original area; nothing bounds it here. A new room is placed with the Room tool in the new construction, inside the limits standing there, and is then picked here.",
-                                                        ));
-                                                    } else {
-                                                        ui.label(tf(
-                                                            "No closed loop of walls or room separators standing in {} runs round the room's point. Close the perimeter in the view with the Room Separator tool, with no gap: from wall face to wall face, or from a wall to a separator, round the area wanted. A wall demolished in an earlier phase no longer bounds it, and a separator stopping short of the wall it meets leaves the loop open.",
-                                                            &[&dialog.phase],
-                                                        ));
-                                                    }
-                                                    ui.label(
-                                                        RichText::new(t(
-                                                            "Finishes stay disabled until the boundary closes in this phase.",
-                                                        ))
-                                                        .small()
-                                                        .color(pal().muted),
-                                                    );
-                                                }
-                                            }
+                                            ui.label(
+                                                RichText::new(tf("No boundary closes this room in {}.", &[&dialog.phase]))
+                                                    .strong()
+                                                    .color(ui.visuals().error_fg_color),
+                                            );
                                         }
                                     }
-                                if closed {
-                                    ui.label(
-                                        RichText::new(t("Boundary closed: pick a surface, then its finishing."))
-                                            .small()
-                                            .color(pal().muted),
-                                    );
                                 }
                                 ui.separator();
                                 // Surface, under the room's description in
@@ -4909,7 +4837,7 @@ impl BimApp {
                                     _ => {
                                         ui.label(
                                             RichText::new(t(
-                                                "No surface yet: check the area in the Rooms column first. Once the boundary closes in this phase, the floor, ceiling, wall faces and beam and column sides bounding the room are picked here, each lit in the view as it is picked.",
+                                                "No surface yet: check the area in the Rooms column first. Once the boundary closes in this phase, the floor and the ceiling of the room are picked here, each lit in the view as it is picked.",
                                             ))
                                             .small()
                                             .color(pal().muted),
@@ -4920,7 +4848,7 @@ impl BimApp {
                             ui.separator();
                             // Finishing: the layers of the surface picked.
                             ui.vertical(|ui| {
-                                ui.set_width((ui.available_width() - 16.0).max(280.0));
+                                ui.set_width(ui.available_width());
                                 ui.label(RichText::new(t("Finishing")).strong());
                                 match &current {
                                     Some(room) if closed => {
@@ -5145,6 +5073,7 @@ impl BimApp {
                             });
                         });
                 });
+                });
                 crate::popup::footer(ui, |ui| {
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                         cancel = ui.button(t("Cancel")).clicked();
@@ -5152,7 +5081,7 @@ impl BimApp {
                     });
                 });
             });
-        if !open {
+        if modal.should_close() {
             cancel = true;
         }
         if let Some(room) = pending_room {

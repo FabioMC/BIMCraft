@@ -18557,13 +18557,18 @@ impl Model {
 
     /// The walls that bound the rooms of `level` (with `rooms`, those whose Room Bounding is on), by id.
     /// (Those whose heights reach the rooms' height, from the lookup when it is made; else among every element.)
-    /// Whether element `id` stands in `phase` (`None`: as always, every one):
-    /// a wall made in a later phase does not bound a room yet, and one taken
-    /// down in an earlier phase no longer does. A separator stands in every
-    /// phase, carrying no phase of its own.
+    /// Whether element `id` stands in `phase` (`None`: the last phase, as
+    /// everywhere a composition is read with none): a wall made in a later
+    /// phase does not bound a room yet, and one taken down in an earlier
+    /// phase no longer does. Reading none as every phase at once left a
+    /// demolished wall bounding rooms beside its replacement. A separator
+    /// stands in every phase, carrying no phase of its own.
     pub(crate) fn standing_in_phase(&self, id: Id, phase: Option<&str>) -> bool {
-        let Some(name) = phase else { return true };
-        let Some(at) = crate::phasing::index(self, name) else { return true };
+        let at = match phase {
+            Some(name) => crate::phasing::index(self, name),
+            None => self.phases.len().checked_sub(1),
+        };
+        let Some(at) = at else { return true };
         self.elements.get(id).is_some_and(|e| crate::phasing::standing(self, e, at))
     }
 
@@ -24068,41 +24073,54 @@ struct WallSegment {
 /// within 300 mm. A separator is a limit wherever it is drawn; drawn to a
 /// wall's centre line, to its finished face, or short of either, the areas
 /// either side of it are two, and an end stopping short left them one.
+/// Room separators run on to the limit each end was drawn to: a separator is
+/// a limit wherever it is drawn, on the line drawn. An end whose line crosses
+/// a limit ahead runs on along its own line, a little past it. An end that
+/// stops beside a corner — offset by a finish, crossing nothing ahead —
+/// keeps its own end where it was drawn and is joined to the nearest limit
+/// ahead by a short connector of its own: replacing the end with that nearest
+/// point bent the whole separator, and the grass beside it, at a slant.
 pub(crate) fn extend_separators(separators: &[(P2, P2)], limits: &[(P2, P2)]) -> Vec<(P2, P2)> {
-    separators
-        .iter()
-        .map(|&(a, b)| {
-            let extend = |from: P2, end: P2| {
-                let way = (end - from).unit();
-                if !way.is_finite() {
-                    return end;
-                }
-                let reach = 2000.0;
-                let hit = limits
-                    .iter()
-                    .chain(separators.iter())
-                    .filter_map(|&(c, d)| geom::crossing(end, end + way * reach, c, d).map(|t| t * reach))
-                    .filter(|d| *d > TOL)
-                    .min_by(f64::total_cmp);
-                if let Some(d) = hit {
-                    return end + way * (d + 10.0);
-                }
-                limits
-                    .iter()
-                    .chain(separators.iter())
-                    .filter_map(|&(c, d)| {
-                        let axis = d - c;
-                        let t = if axis.dot(axis) > 0.0 { ((end - c).dot(axis) / axis.dot(axis)).clamp(0.0, 1.0) } else { 0.0 };
-                        let near = c + axis * t;
-                        let gap = near - end;
-                        (gap.dot(way) > TOL && gap.length() <= 300.0).then_some((gap.length(), near))
-                    })
-                    .min_by(|a, b| a.0.total_cmp(&b.0))
-                    .map_or(end, |(_, near)| near)
-            };
-            (extend(b, a), extend(a, b))
-        })
-        .collect()
+    let mut out = Vec::new();
+    for &(a, b) in separators {
+        // Each end: where the separator itself now ends, and the connector
+        // joining it to a limit beside it, where one is needed.
+        let extend = |from: P2, end: P2| -> (P2, Option<(P2, P2)>) {
+            let way = (end - from).unit();
+            if !way.is_finite() {
+                return (end, None);
+            }
+            let reach = 2000.0;
+            let hit = limits
+                .iter()
+                .chain(separators.iter())
+                .filter_map(|&(c, d)| geom::crossing(end, end + way * reach, c, d).map(|t| t * reach))
+                .filter(|d| *d > TOL)
+                .min_by(f64::total_cmp);
+            if let Some(d) = hit {
+                return (end + way * (d + 10.0), None);
+            }
+            let near = limits
+                .iter()
+                .chain(separators.iter())
+                .filter_map(|&(c, d)| {
+                    let axis = d - c;
+                    let t = if axis.dot(axis) > 0.0 { ((end - c).dot(axis) / axis.dot(axis)).clamp(0.0, 1.0) } else { 0.0 };
+                    let near = c + axis * t;
+                    let gap = near - end;
+                    (gap.dot(way) > TOL && gap.length() <= 300.0).then_some((gap.length(), near))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, near)| near);
+            (end, near.map(|near| (end, near)))
+        };
+        let (a, join_a) = extend(b, a);
+        let (b, join_b) = extend(a, b);
+        out.push((a, b));
+        out.extend(join_a);
+        out.extend(join_b);
+    }
+    out
 }
 
 fn to_centre(from: P2, end: P2, walls: &[WallSegment]) -> P2 {

@@ -23867,7 +23867,10 @@ fn room(s: &mut Session, p: &Value) -> R {
         ));
     }
     // Unbounded, it is placed all the same, as Revit's, with a warning that says why.
-    let (area, warning) = match m.room_bound(&r, m.room_area) {
+    // In the phase it is placed in: a room demolished in an earlier phase does
+    // not take this space from the new room, and one made in a later phase
+    // does not share it yet.
+    let (area, warning) = match m.room_bound_in_phase(&r, m.room_area, s.phase.as_deref()) {
         Ok(region) => (m2(region.area()), None),
         Err(Unbound::NotEnclosed) => (
             0.0,

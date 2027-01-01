@@ -449,6 +449,10 @@ pub fn refusal(m: &Model, e: &Element) -> Option<String> {
 struct RoomInPhase {
     guid: Guid,
     region: Region,
+    /// Its bottom and top: which slab faces it, a floor at its base and a
+    /// ceiling at its top, whatever level either was drawn on.
+    base: f64,
+    top: f64,
 }
 
 /// The rooms on `level` standing in the phase at `at`, each with its boundary at the
@@ -501,7 +505,8 @@ fn rooms_in_phase(m: &Model, level: Guid, at: usize) -> RoomsInPhase {
         if let Ok(region) = look.bound_in_phase(r, RoomArea::Finish, phase)
             && let Some(guid) = m.elements.guid(*id)
         {
-            rooms.push(RoomInPhase { guid, region });
+            let (base, top) = m.room_span(r);
+            rooms.push(RoomInPhase { guid, region, base, top });
         }
     }
     (rooms, rings.into_iter().map(|(_, ring)| ring).collect(), separators)
@@ -532,12 +537,47 @@ fn sample(ring: &[P2], holes: &[Vec<P2>]) -> Option<P2> {
 type Drawn = (String, Vec<P2>, Vec<Vec<P2>>);
 
 fn slab_regions(m: &Model, id: Id, e: &Element, at: usize, drawn: &[Drawn]) -> Result<Vec<OutlineRegion>, String> {
+    let phase = m.phases.get(at).map(String::as_str);
     let (level, boundary, openings, z) = match e {
-        Element::Floor(f) => (f.level, &f.boundary, &f.openings, m.elevation(f.level) + f.offset),
-        Element::Ceiling(c) => (c.level, &c.boundary, &c.openings, m.elevation(c.level) + c.offset),
+        // The face the room stands on or under, in this phase.
+        Element::Floor(f) => (f.level, &f.boundary, &f.openings, m.floor_top_at(f, phase).z),
+        Element::Ceiling(c) => (c.level, &c.boundary, &c.openings, m.elevation(c.level) + m.ceiling_bottom_offset_at(c, phase)),
         _ => return Err(refusal(m, e).unwrap_or_else(|| "not a floor or a ceiling".into())),
     };
-    let (rooms, wall_rings, separators) = rooms_in_phase(m, level, at);
+    // The rooms this slab faces, of every level: a floor drawn on the yard
+    // level with an offset up to the house level is the bedroom's floor
+    // there, and reading only its own level's rooms left that part of the
+    // bedroom out of the division — a tooth of the element's own finish
+    // standing in the room, its area missing from the room's floor. A floor
+    // faces a room whose base its top is at, a ceiling one whose top its
+    // underside is at, within the same reach the surface list takes.
+    let mut rooms: Vec<RoomInPhase> = Vec::new();
+    let mut wall_rings: Vec<Vec<P2>> = Vec::new();
+    let mut separators: Vec<(P2, P2)> = Vec::new();
+    for (level_id, element) in &m.elements {
+        if !matches!(element, Element::Level(_)) {
+            continue;
+        }
+        let Some(guid) = m.elements.guid(*level_id) else { continue };
+        let (level_rooms, rings, level_separators) = rooms_in_phase(m, guid, at);
+        let faced: Vec<RoomInPhase> = level_rooms
+            .into_iter()
+            .filter(|room| {
+                let limit = if matches!(e, Element::Floor(_)) { room.base } else { room.top };
+                (z - limit).abs() <= SURFACE_AT_ROOM_LIMIT
+            })
+            .collect();
+        if guid != level && faced.is_empty() {
+            continue;
+        }
+        for room in faced {
+            if !rooms.iter().any(|r| r.guid == room.guid) {
+                rooms.push(room);
+            }
+        }
+        wall_rings.extend(rings);
+        separators.extend(level_separators);
+    }
     // The shafts cutting it in this phase: one wholly in a region is a hole in it, one
     // crossing a room boundary is refused, naming it.
     let mut holes: Vec<Vec<P2>> = openings.clone();
