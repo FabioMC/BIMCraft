@@ -351,8 +351,31 @@ pub fn region_statuses(m: &Model, e: &Element, region: &OutlineRegion, phase: Op
     let Some(phase) = m.floor_phase(phase) else {
         return vec![LayerStatus::Existing; layers.len()];
     };
+    // In a room the whole stretch has the phase, never a layer mark: the
+    // virtual floor is born in the room's phase and goes when the room is
+    // demolished, so a cell whose room is demolished in this phase is
+    // demolished whole, and a layer's standing otherwise derives — one
+    // standing as the element's is existing, one added or changed is new.
+    // Marks an older sitting left on a cell's layers are not read here.
+    let room_cell = region.span.is_none() && region.room.is_some();
+    if room_cell
+        && region.room.and_then(|guid| m.elements.get(guid)).is_some_and(|room| phasing::value(m, room, phasing::DEMOLISHED) == Some(phase))
+    {
+        return vec![LayerStatus::Demolished; layers.len()];
+    }
+    let layers: Cow<[Layer]> = if room_cell {
+        Cow::Owned(layers.iter().map(|layer| Layer { new: false, demolished: false, ..layer.clone() }).collect())
+    } else {
+        layers
+    };
     let Some(snapshot) = outline_at(m, e, Some(phase)).filter(|s| s.phase == phase) else {
-        return vec![LayerStatus::Existing; layers.len()];
+        // No snapshot written in this phase: a cell standing with layers of
+        // its own still derives against the element's build-up here.
+        return if room_cell && region.layers.is_some() {
+            crate::model::classify_layers(&layers, &element_layers(m, e, Some(phase)))
+        } else {
+            vec![LayerStatus::Existing; layers.len()]
+        };
     };
     let _ = snapshot;
     let at = m.phases.iter().position(|p| p == phase).unwrap_or(0);
@@ -471,8 +494,8 @@ fn rooms_in_phase(m: &Model, level: Guid, at: usize) -> RoomsInPhase {
         .into_iter()
         .filter(|(id, _)| m.elements.get(*id).is_some_and(|e| phasing::standing(m, e, at)))
         .collect();
-    // The separators standing here — every one, a separator carrying no phase
-    // of its own — with each end run on to the finished face it meets, as
+    // The separators standing in this phase — one made in a later phase does
+    // not divide this one yet — with each end run on to the finished face it meets, as
     // the room plan runs it: a separator is a limit wherever it is drawn,
     // and it cuts a floor or a ceiling into finish regions where no room is
     // closed on either side.
@@ -480,7 +503,7 @@ fn rooms_in_phase(m: &Model, level: Guid, at: usize) -> RoomsInPhase {
         .elements
         .values()
         .filter_map(|e| match e {
-            Element::RoomSeparator(rs) if m.same(rs.level, level) => Some((rs.start, rs.end)),
+            Element::RoomSeparator(rs) if m.same(rs.level, level) && phasing::standing(m, e, at) => Some((rs.start, rs.end)),
             _ => None,
         })
         .collect();
@@ -647,15 +670,28 @@ fn slab_regions(m: &Model, id: Id, e: &Element, at: usize, drawn: &[Drawn]) -> R
         }
     }
     let mut regions = Vec::new();
-    for face in geom::faces(&lines, TOL) {
-        if geom::area(&face) <= TOL * TOL {
+    // The faces as regions, each less the islands standing inside it: a room
+    // boundary at the finished faces stands inside the slab's own outline,
+    // and reading the outline's face whole beside the room's cell counted
+    // the cell twice — the sample house's floor listed its new room at
+    // 34.91 m² and the whole 70 m² floor as the same room again, and
+    // applying a finish there painted the house entire. Less its islands,
+    // the outline's region is the rest around the cells, and the cells and
+    // the rest together are the element, neither more nor less.
+    for face in geom::Faces::new(geom::faces(&lines, TOL)).regions(TOL) {
+        if face.area() <= TOL * TOL {
             continue;
         }
-        let Some(p) = sample(&face, &[]) else { continue };
+        let Some(p) = geom::inner_point(&face) else { continue };
         if !geom::contains(boundary, p) || holes.iter().any(|h| geom::contains(h, p)) {
             continue;
         }
-        if wall_rings.iter().any(|ring| geom::contains(ring, p)) {
+        // A face wholly inside a wall's ring is under the wall, no region.
+        if wall_rings.iter().any(|ring| {
+            face.outer
+                .iter()
+                .all(|q| geom::contains(ring, *q) || geom::ring_edges(ring).any(|(a, b)| geom::dist_to_segment(*q, a, b) <= TOL))
+        }) {
             continue;
         }
         // A drawn finish region first: the designer delimited it on purpose, inside a
@@ -669,11 +705,35 @@ fn slab_regions(m: &Model, id: Id, e: &Element, at: usize, drawn: &[Drawn]) -> R
         // join or a threshold — is no region to design: it would sit in the selector
         // as a Rest of 0.0 m² beside the real ones, saying nothing. It stands with
         // the element's composition, as what no region covers does.
-        if room.is_none() && name.is_none() && geom::area(&face).abs() < 10_000.0 {
+        if room.is_none() && name.is_none() && face.area() < 10_000.0 {
             continue;
         }
-        let own_holes: Vec<Vec<P2>> = holes.iter().filter(|h| sample(h, &[]).is_some_and(|q| geom::contains(&face, q))).cloned().collect();
-        regions.push(OutlineRegion { room, name, boundary: crate::commands::tidy(&face), openings: own_holes, ..Default::default() });
+        // The rest that lies wholly under the walls standing here is no region
+        // either: the frame between the finished faces and the slab's outline
+        // at the wall centre lines. It stands with the element's composition,
+        // as what no region covers does, and the takeoff counts it there.
+        if room.is_none() && name.is_none() && wall_rings.iter().any(|ring| geom::contains(ring, p)) {
+            let mut pieces = vec![face.outer.clone()];
+            for hole in &face.holes {
+                pieces = crate::walls::minus(&pieces, hole);
+            }
+            for ring in &wall_rings {
+                pieces = crate::walls::minus(&pieces, ring);
+            }
+            if pieces.iter().map(|piece| geom::area(piece).abs()).sum::<f64>() < 10_000.0 {
+                continue;
+            }
+        }
+        let mut own_holes: Vec<Vec<P2>> = face.holes.clone();
+        own_holes.extend(
+            holes
+                .iter()
+                .filter(|h| {
+                    sample(h, &[]).is_some_and(|q| geom::contains(&face.outer, q) && !face.holes.iter().any(|hole| geom::contains(hole, q)))
+                })
+                .cloned(),
+        );
+        regions.push(OutlineRegion { room, name, boundary: crate::commands::tidy(&face.outer), openings: own_holes, ..Default::default() });
     }
     // In a steady order: a room's regions by room, the rest last, each by where it lies.
     regions.sort_by(|a, b| {
@@ -1184,20 +1244,13 @@ fn apply(s: &mut Session, ending: BTreeMap<Id, Vec<OutlineSnapshot>>) {
 
 /// A region's outline in pieces, less its openings: what a solid of it is made of.
 pub fn region_pieces(region: &OutlineRegion) -> Vec<Vec<P2>> {
-    if region.openings.is_empty() {
-        return vec![region.boundary.clone()];
-    }
-    let mut lines: Vec<(P2, P2)> = geom::ring_edges(&region.boundary).collect();
+    // Less its openings, cut out: the outline's face whole beside the
+    // opening's own filled the opening in again.
+    let mut pieces = vec![region.boundary.clone()];
     for opening in &region.openings {
-        lines.extend(geom::ring_edges(opening));
+        pieces = crate::walls::minus(&pieces, opening);
     }
-    geom::faces(&lines, TOL)
-        .into_iter()
-        .filter(|face| geom::area(face) > TOL * TOL)
-        .filter(|face| {
-            sample(face, &[]).is_some_and(|p| geom::contains(&region.boundary, p) && !region.openings.iter().any(|o| geom::contains(o, p)))
-        })
-        .collect()
+    pieces
 }
 
 /// What of an element's outline no region covers — under the walls standing in the phase,
@@ -1209,16 +1262,29 @@ pub fn remainder_pieces(boundary: &[P2], openings: &[Vec<P2>], regions: &[Outlin
     }
     for region in regions {
         lines.extend(geom::ring_edges(&region.boundary));
+        for opening in &region.openings {
+            lines.extend(geom::ring_edges(opening));
+        }
     }
-    geom::faces(&lines, TOL)
+    // Regions less their islands, as the division itself is read: the
+    // outline's face whole would claim every cell inside it as remainder too.
+    geom::Faces::new(geom::faces(&lines, TOL))
+        .regions(TOL)
         .into_iter()
-        .filter(|face| geom::area(face) > TOL * TOL)
+        .filter(|face| face.area() > TOL * TOL)
         .filter(|face| {
-            sample(face, &[]).is_some_and(|p| {
+            geom::inner_point(face).is_some_and(|p| {
                 geom::contains(boundary, p)
                     && !openings.iter().any(|o| geom::contains(o, p))
-                    && !regions.iter().any(|r| geom::contains(&r.boundary, p))
+                    && !regions.iter().any(|r| geom::contains(&r.boundary, p) && !r.openings.iter().any(|o| geom::contains(o, p)))
             })
+        })
+        .flat_map(|face| {
+            let mut pieces = vec![face.outer];
+            for hole in &face.holes {
+                pieces = crate::walls::minus(&pieces, hole);
+            }
+            pieces
         })
         .collect()
 }
@@ -1327,6 +1393,44 @@ fn division_for_room(m: &Model, e: &Element, id: Id, phase: &str, guid: Guid) ->
     }
 }
 
+/// The one division of a floor or ceiling in `phase`, as every reader has it —
+/// drawing, takeoff, schedules: the division as the boundary stands now, the
+/// compositions written on it preserved by room, or the standing snapshot
+/// where it cannot be cut now. Reading only the snapshot let a stale division
+/// count a cell and the whole element over it twice; reading only a fresh cut
+/// lost the build-ups written on it. Looking writes nothing.
+pub fn division(m: &Model, e: &Element, id: Id, phase: &str) -> Vec<OutlineRegion> {
+    let standing = regions_at(m, e, Some(phase)).map(|regions| regions.to_vec());
+    match compute(m, id, phase) {
+        Ok(regions) if !regions.is_empty() => match &standing {
+            Some(old) => preserve(old, regions),
+            None => regions,
+        },
+        _ => standing.unwrap_or_default(),
+    }
+}
+
+/// The division as a drawing reader has it: the standing snapshot, unless it
+/// claims more than the element — a snapshot written before the outline's
+/// face was read less its islands names a cell and the whole slab over it —
+/// when the one division is read instead. The snapshot alone in the ordinary
+/// case, so a frame computes nothing it does not have to.
+pub fn regions_read(m: &Model, e: &Element, id: Id, phase: Option<&str>) -> Option<Vec<OutlineRegion>> {
+    let regions = regions_at(m, e, phase)?;
+    let (boundary, openings) = match e {
+        Element::Floor(f) => (&f.boundary, &f.openings),
+        Element::Ceiling(c) => (&c.boundary, &c.openings),
+        _ => return Some(regions.to_vec()),
+    };
+    let net = geom::area(boundary).abs() - openings.iter().map(|o| geom::area(o).abs()).sum::<f64>();
+    let covered: f64 = regions.iter().map(|region| region.area().max(0.0)).sum();
+    if covered <= net + 1.0 {
+        return Some(regions.to_vec());
+    }
+    let phase = m.floor_phase(phase)?;
+    Some(division(m, e, id, phase))
+}
+
 /// The regions of floor or ceiling `element` that are room `room_id`'s in `phase`,
 /// from the division as it stands calculated there — a snapshot naming the room
 /// where one is written, else the division as it would be cut now. What lighting
@@ -1391,17 +1495,20 @@ pub fn room_surfaces(m: &Model, room_id: Id, phase: &str) -> Vec<RoomSurface> {
                     continue;
                 }
                 let regions = division_for_room(m, e, *id, phase, guid);
-                for region in &regions {
-                    if region.room != Some(guid) {
-                        continue;
-                    }
+                // One surface per element, its cells of this room summed: a
+                // floor cut round a column is two cells of the one floor, and
+                // listing each beside the other read as two elements — the
+                // sample house listed "#100023 + #100023". The build-up shown
+                // is the room's own where a cell carries one.
+                let mine: Vec<&OutlineRegion> = regions.iter().filter(|region| region.room == Some(guid)).collect();
+                if let Some(region) = mine.iter().find(|region| region.has_own()).or_else(|| mine.first()) {
                     let snapshot_phase = outline_at(m, e, Some(phase)).map(|s| s.phase.as_str());
                     let (own, layers) = region_seed(region, None, &element_layers(m, e, Some(phase)), snapshot_phase != Some(phase));
                     out.push(RoomSurface {
                         element: *id,
                         kind: if matches!(e, Element::Floor(_)) { RoomSurfaceKind::Floor } else { RoomSurfaceKind::Ceiling },
                         span: None,
-                        area: region.area().max(0.0),
+                        area: mine.iter().map(|region| region.area().max(0.0)).sum(),
                         layers,
                         own,
                         held: false,

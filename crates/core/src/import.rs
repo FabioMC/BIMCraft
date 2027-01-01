@@ -5069,7 +5069,7 @@ fn from_file(file: &File, name: &str, seed: u64, budget: &Budget) -> Result<Impo
             if start.dist(end) <= TOL {
                 continue;
             }
-            let sid = m.insert(Element::RoomSeparator(RoomSeparator { level, start, end }));
+            let sid = m.insert(Element::RoomSeparator(RoomSeparator { level, start, end, params: Default::default() }));
             from.insert(sid, who(id));
             origin.entry(id).or_insert(sid);
             elements_from.entry(id).or_default().push(sid);

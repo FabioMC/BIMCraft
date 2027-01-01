@@ -5653,7 +5653,7 @@ fn section_base_cancellable(
             // where it is under a wall or in a region without one of its own), washed
             // where a layer is new or demolished in this phase.
             if let Some(e) = m.elements.get(owner)
-                && let Some(regions) = crate::room_outline::regions_at(m, e, look.phase())
+                && let Some(regions) = crate::room_outline::regions_read(m, e, owner, look.phase())
                 && regions.iter().any(|region| region.has_own())
             {
                 let (x_lo, x_hi) = r.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), q| (lo.min(q.0), hi.max(q.0)));
@@ -7963,8 +7963,8 @@ fn plan_raw_with_shapes(
         // snapshot there: each region's boundary at the finished faces, and a region with
         // a composition of its own in its top layer's surface, washed where that layer is
         // new or demolished in this phase, as the whole floor's is.
-        if let Some(regions) = crate::room_outline::regions_at(m, e, look.phase()) {
-            for region in regions {
+        if let Some(regions) = crate::room_outline::regions_read(m, e, id, look.phase()) {
+            for region in &regions {
                 if region.boundary.len() < 3 {
                     continue;
                 }

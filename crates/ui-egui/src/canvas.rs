@@ -5076,6 +5076,55 @@ impl BimApp {
                 }
             }
         }
+        // A selected floor or ceiling the rooms have cut: its cells with a
+        // composition of their own demarcated, not only the element's original
+        // outline — selecting the bedroom's new floor lit the slab whole, the
+        // strip inside the bathroom with it and the tooth in the bedroom's
+        // corner out of it, which is graphically wrong where the cell is a
+        // virtual floor of its own. The element's outline still shows as the
+        // selection has it; the cells stand over it in the picked colour.
+        {
+            let view_phase =
+                self.graphics_now().phase.filter(|phase| model.phases.contains(phase)).or_else(|| model.phases.last().cloned());
+            if let Some(view_phase) = view_phase {
+                for id in &self.selection {
+                    let Some(element) = model.elements.get(*id) else { continue };
+                    if !matches!(element, Element::Floor(_) | Element::Ceiling(_)) {
+                        continue;
+                    }
+                    let Some(regions) = bimcraft_core::room_outline::regions_at(&model, element, Some(&view_phase)) else { continue };
+                    if !regions.iter().any(|region| region.layers.is_some()) {
+                        continue;
+                    }
+                    let accent = crate::curtain::picked_part_color();
+                    // Every cell of the division is demarcated, not only the
+                    // ones with a composition of their own: the bedroom's
+                    // cell stands with the element's layers where only the
+                    // bathroom was given its own, and lighting own cells
+                    // alone left the bedroom's pick showing the slab's
+                    // original outline across both rooms. A cell of its own
+                    // stands stronger; the rest still read as the virtual
+                    // floors they are, each by its room's perimeter.
+                    for region in bimcraft_core::room_outline::division(&model, element, *id, &view_phase).iter() {
+                        let strength = if region.layers.is_some() { 1.0 } else { 0.55 };
+                        let mut mesh = Mesh::default();
+                        for ring in bimcraft_core::room_outline::region_pieces(region) {
+                            let first = mesh.vertices.len() as u32;
+                            for q in &ring {
+                                mesh.colored_vertex(pos(rect.min, view.px(*q)), accent.gamma_multiply(0.25 * strength));
+                            }
+                            for [a, b, c] in geom::triangulate(&ring) {
+                                mesh.add_triangle(first + a as u32, first + b as u32, first + c as u32);
+                            }
+                        }
+                        p.add(Shape::mesh(mesh));
+                        let pts: Vec<Pos2> = region.boundary.iter().map(|q| pos(rect.min, view.px(*q))).collect();
+                        p.add(Shape::closed_line(pts.clone(), Stroke::new(8.0, accent.gamma_multiply(0.35 * strength))));
+                        p.add(Shape::closed_line(pts, Stroke::new(3.5, accent.gamma_multiply(strength))));
+                    }
+                }
+            }
+        }
         // The surface picked in Room Merge & Cut's Surface column, lit in the
         // view: a floor or ceiling region filled stronger, a wall stretch's
         // face a thick line along it, a member side marked as its own dialog

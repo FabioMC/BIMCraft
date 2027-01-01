@@ -1288,3 +1288,132 @@ fn a_demolished_room_does_not_take_the_new_rooms_space_with_no_phase_asked() {
     assert!(rooms.region(element(new_room)).is_some(), "the new room is bounded with no phase asked");
     assert!(rooms.region(element(living)).is_none(), "the demolished room bounds nothing in the last phase");
 }
+
+#[test]
+fn a_separator_carries_its_phase_and_divides_only_where_it_stands() {
+    let mut s = Session::new();
+    let floor = yard(&mut s);
+    run(&mut s, "wall", json!({"points": [[0, 0], [12000, 0], [12000, 8000], [0, 8000]], "closed": true}));
+    let whole = id(&run(&mut s, "room", json!({"point": [2000, 4000], "name": "Yard"})));
+    run(&mut s, "phase", json!({"now": "New Construction"}));
+    let separator = id(&run(&mut s, "room_separator", json!({"points": [[4000, 150], [4000, 7850]]})));
+    // Drawn in New Construction, it is made there, as any other element is.
+    let params = match s.model.elements.get(separator) {
+        Some(Element::RoomSeparator(rs)) => rs.params.clone(),
+        other => panic!("no separator: {other:?}"),
+    };
+    assert_eq!(params["Phase Created"], json!("New Construction"), "{params:?}");
+    // The existing yard is still one room there; the separator divides the new
+    // construction alone.
+    near(&surface(&mut s, whole, "Existing", "floor")["area_m2"], 90.09);
+    assert!(regions(&mut s, floor, "Existing").is_empty());
+    let barbecue = id(&run(&mut s, "room", json!({"point": [2000, 4000], "name": "Barbecue"})));
+    near(&surface(&mut s, barbecue, "New Construction", "floor")["area_m2"], 30.42);
+    // Taken down in a phase, it no longer divides that phase.
+    run(&mut s, "modify", json!({"id": separator, "params": {"Phase Demolished": "New Construction"}}));
+    assert!(
+        finishes(&mut s, barbecue, "New Construction").is_empty()
+            || surface(&mut s, barbecue, "New Construction", "floor")["area_m2"].as_f64().unwrap() > 60.0,
+        "a demolished separator still divided the yard"
+    );
+}
+
+#[test]
+fn a_separator_end_on_a_finished_face_gains_no_diagonal_connector() {
+    // Fabio's yard: the separator ends exactly on the east wall's finished
+    // face, with another limit ahead and to the side. Looking past the face
+    // for something to join bent a diagonal connector to it and cut a white
+    // wedge out of the room.
+    let separators = [(crate::geom::P2(3880.0, 5155.0), crate::geom::P2(4605.0, 5155.0))];
+    let limits = [
+        (crate::geom::P2(4605.0, 1565.0), crate::geom::P2(4605.0, 9350.0)),
+        (crate::geom::P2(4730.0, 5280.0), crate::geom::P2(4730.0, 6000.0)),
+    ];
+    let out = crate::model::extend_separators(&separators, &limits);
+    assert_eq!(out, separators.to_vec(), "the end on the face was already closed there");
+}
+
+#[test]
+fn a_room_cell_inside_the_slab_outline_is_counted_once_not_with_the_whole_floor() {
+    // The sample house: the floor's outline at the wall centre lines, the
+    // room's boundary at the finished faces inside it. The outline's face
+    // whole beside the cell listed the room at its cell and at the whole
+    // floor again, and applying a finish painted the house entire.
+    let mut s = Session::new();
+    let (floor, _living, bath) = slab(&mut s);
+    partition(&mut s);
+    let floors: Vec<Value> = finishes(&mut s, bath, "New Construction").into_iter().filter(|x| x["surface"] == "floor").collect();
+    assert_eq!(floors.len(), 1, "one floor surface, not the cell and the whole slab: {floors:?}");
+    let cell = floors[0]["area_m2"].as_f64().unwrap();
+    assert!(cell < 24.0, "the cell, not the 48 m² slab: {cell}");
+    run(
+        &mut s,
+        "room_finishes",
+        json!({"id": bath, "phase": "New Construction",
+               "edits": [{"element": floor, "surface": "floor", "layers": ceramic()}]}),
+    );
+    let out = run(&mut s, "takeoff", json!({"categories": ["floor"]}));
+    let rows = out["rows"].as_array().unwrap();
+    let area = |material: &str, status: &str| {
+        rows.iter()
+            .filter(|r| r["material"] == material && r["status"] == status)
+            .map(|r| r["area_m2"].as_f64().unwrap_or(0.0))
+            .sum::<f64>()
+    };
+    near(&json!(area("Ceramic tile", "new")), cell);
+    // Cells and rest together are the element: the structure counts once over
+    // the whole slab, the wood only where the room did not take the space.
+    near(&json!(area("Concrete", "existing") + area("Concrete", "new")), 48.0);
+    near(&json!(area("Wood", "existing")), 48.0 - cell);
+    for row in rows {
+        assert_eq!(row["phase"], "New Construction", "{row}");
+    }
+}
+
+#[test]
+fn a_room_cell_with_no_build_up_is_a_shaft_and_counts_nothing_there() {
+    let mut s = Session::new();
+    let (floor, _living, bath) = slab(&mut s);
+    partition(&mut s);
+    let cell = surface(&mut s, bath, "New Construction", "floor")["area_m2"].as_f64().unwrap();
+    run(
+        &mut s,
+        "room_finishes",
+        json!({"id": bath, "phase": "New Construction",
+               "edits": [{"element": floor, "surface": "floor", "layers": []}]}),
+    );
+    let out = run(&mut s, "takeoff", json!({"categories": ["floor"]}));
+    let concrete: f64 =
+        out["rows"].as_array().unwrap().iter().filter(|r| r["material"] == "Concrete").map(|r| r["area_m2"].as_f64().unwrap_or(0.0)).sum();
+    near(&json!(concrete), 48.0 - cell);
+}
+
+#[test]
+fn a_door_sill_rises_with_the_room_cells_finished_floor_in_that_phase() {
+    let mut s = Session::new();
+    let (floor, _living, bath) = slab(&mut s);
+    partition(&mut s);
+    run(&mut s, "type", json!({"category": "door", "name": "Vao 900", "width": 900, "height": 2100, "operation": "single"}));
+    let door = id(&run(&mut s, "door", json!({"at": [4000, 3000], "type": "Vao 900"})));
+    // The bathroom's cell finishes 25 mm thicker above the structure than the
+    // slab's wood does: finish 40 against 15, the structure staying put.
+    let thick = json!([
+        {"function": "finish", "material": "Ceramic tile", "thickness": 40},
+        {"function": "structure", "material": "Concrete", "thickness": 160},
+    ]);
+    run(
+        &mut s,
+        "room_finishes",
+        json!({"id": bath, "phase": "New Construction",
+               "edits": [{"element": floor, "surface": "floor", "layers": thick}]}),
+    );
+    let opening = match s.model.elements.get(door) {
+        Some(Element::Door(o)) => o.clone(),
+        other => panic!("no door: {other:?}"),
+    };
+    near(&json!(s.model.opening_sill_rise_in_phase(&opening, Some("New Construction")) / 1000.0), 0.025);
+    near(&json!(s.model.opening_sill_rise_in_phase(&opening, Some("Existing"))), 0.0);
+    let placed = s.model.opening_placement_in_phase(&opening, Some("New Construction")).unwrap();
+    let before = s.model.opening_placement_in_phase(&opening, Some("Existing")).unwrap();
+    near(&json!((placed.origin[2] - before.origin[2]) / 1000.0), 0.025);
+}

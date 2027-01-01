@@ -4100,7 +4100,20 @@ pub(crate) fn export_with(m: &Model, reference_rooms: bool, at: Origin, schema: 
     // a part of its element with the layer set it stands with there: the element is one
     // product, its regions are its parts, aggregated to it.
     for (id, e) in &m.elements {
-        let Some(regions) = crate::room_outline::regions_at(m, e, None).filter(|r| !r.is_empty()) else { continue };
+        // A floor or ceiling from the one division every reader has, so a part
+        // here is the cell the drawing paints and the takeoff counts.
+        let regions = match e {
+            Element::Floor(_) | Element::Ceiling(_) => m
+                .phases
+                .last()
+                .map(|phase| crate::room_outline::division(m, e, *id, phase))
+                .filter(|regions| regions.iter().any(|region| region.layers.is_some()))
+                .unwrap_or_default(),
+            _ => crate::room_outline::regions_at(m, e, None).map(|regions| regions.to_vec()).unwrap_or_default(),
+        };
+        if regions.is_empty() {
+            continue;
+        }
         let (host, level) = match e {
             Element::Floor(f) => (hosts.get(id).map(|h| h.0), f.level),
             Element::Ceiling(c) => (hosts.get(id).map(|h| h.0), c.level),

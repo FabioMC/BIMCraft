@@ -18658,7 +18658,7 @@ fn room_separator(s: &mut Session, p: &Value) -> R {
     let ids: Vec<Id> = pts
         .windows(2)
         .filter_map(|seg| match seg {
-            [a, b] => Some(m.insert(Element::RoomSeparator(RoomSeparator { level, start: *a, end: *b }))),
+            [a, b] => Some(m.insert(Element::RoomSeparator(RoomSeparator { level, start: *a, end: *b, params: Default::default() }))),
             _ => None,
         })
         .collect();

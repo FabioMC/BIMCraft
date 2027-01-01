@@ -189,9 +189,9 @@ fn room_surface_label(model: &Model, surface: &RoomSurface) -> String {
             let (area, unit) = model.area(surface.area);
             let area = format!("{area:.2} {unit}");
             if matches!(surface.kind, RoomSurfaceKind::Floor) {
-                tf("Floor — {} · {} · {} (#{})", &[type_name, &level, &area, &element.to_string()])
+                tf("Floor — {} · {} · cell {} (#{})", &[type_name, &level, &area, &element.to_string()])
             } else {
-                tf("Ceiling — {} · {} · {} (#{})", &[type_name, &level, &area, &element.to_string()])
+                tf("Ceiling — {} · {} · cell {} (#{})", &[type_name, &level, &area, &element.to_string()])
             }
         }
         RoomSurfaceKind::Wall(face) => {
@@ -243,6 +243,19 @@ fn room_surface_enter(model: &Model, room: Id, phase: &str, key: &RoomSurfaceKey
 /// Apply.
 fn room_surface_leave(dialog: &mut RoomMergeCutDialog) {
     let (Some(room), Some(key)) = (dialog.id, dialog.surface.clone()) else { return };
+    // No New or Demolish mark is set here: in a room the whole stretch has
+    // the phase — the virtual floor is born in the room's phase and goes
+    // when the room is demolished — and a layer's status derives from that
+    // and from the element's build-up. Marks an older sitting left on the
+    // layers are let go, so none contradicts the derivation.
+    for layer in &mut dialog.layers {
+        layer.new = false;
+        layer.demolished = false;
+    }
+    for layer in &mut dialog.entered.1 {
+        layer.new = false;
+        layer.demolished = false;
+    }
     dialog.edits.retain(|edit| !(edit.room == room && edit.phase == dialog.phase && edit.key == key));
     if (dialog.own, &dialog.layers) != (dialog.entered.0, &dialog.entered.1) {
         dialog.edits.push(RoomSurfaceEdit { room, phase: dialog.phase.clone(), key, layers: dialog.own.then(|| dialog.layers.clone()) });
@@ -258,6 +271,11 @@ struct RoomInView {
     label: String,
     status: bimcraft_core::phasing::Status,
     boundary: Option<bimcraft_core::geom::Region>,
+    /// Its boundary as the project measures room areas (Room Area Computation):
+    /// the area its tag and properties show, so the dialog and the tag are one
+    /// number, named as the room's. The boundary above is at the finished
+    /// faces, where the floor is cut — the cell's measure, named as such.
+    measured: Option<bimcraft_core::geom::Region>,
 }
 
 /// Whether plan point `p` lies in crop `crop`, its edges counting.
@@ -4478,7 +4496,8 @@ impl BimApp {
                     let boundary = room_in_plan(model, level, crop, *id, room, phase)?;
                     let name = if room.name.trim().is_empty() { t("Room").to_string() } else { room.name.clone() };
                     let label = if room.number.trim().is_empty() { name } else { format!("{name} {}", room.number) };
-                    Some(RoomInView { id: *id, label, status, boundary })
+                    let measured = model.room_region_in_phase(room, model.room_area, Some(phase));
+                    Some(RoomInView { id: *id, label, status, boundary, measured })
                 }
                 _ => None,
             })
@@ -4599,6 +4618,9 @@ impl BimApp {
             .over_the_window()
             .show(ctx, |ui| {
                 crate::popup::body(ui, |ui| {
+                    // Compact: the window took nearly the whole height of the
+                    // screen, mostly white space between options.
+                    ui.spacing_mut().item_spacing.y = 4.0;
                     ui.label(
                         RichText::new(t("Note: This is a development feature. Only floor and ceiling is working at this moment."))
                             .strong()
@@ -4650,7 +4672,7 @@ impl BimApp {
                                 ui.label(RichText::new(tf("in {}", &[&view_title])).small().color(pal().muted));
                                 // The rooms of this view alone, in a combo as the
                                 // phase is picked: no long list of the project.
-                                let room_text = |room: &RoomInView| match &room.boundary {
+                                let room_text = |room: &RoomInView| match &room.measured {
                                     Some(region) => {
                                         let (area, unit) = model.area(region.area().max(0.0));
                                         format!("{} — {area:.2} {unit}", room.label)
@@ -4691,13 +4713,24 @@ impl BimApp {
                                     ui.label(tf("{} — {}, in {}", &[&room.label, status, &dialog.phase]));
                                     match &room.boundary {
                                         Some(region) => {
-                                            let (area, unit) = model.area(region.area().max(0.0));
+                                            // Two areas, each named: the room's, as the
+                                            // project measures it and its tag shows it,
+                                            // and the floor cell's at the finished
+                                            // faces, where the slab is cut. They differ
+                                            // where Room Area Computation is not at the
+                                            // finish — the sample house read 38.00 m² on
+                                            // the tag and 34.91 m² here, both right,
+                                            // neither named.
+                                            let measured = room.measured.as_ref().unwrap_or(region);
+                                            let (area, unit) = model.area(measured.area().max(0.0));
                                             let area = format!("{area:.2} {unit}");
-                                            let perimeter = model.length(region.perimeter());
+                                            let perimeter = model.length(measured.perimeter());
+                                            let (cell, cell_unit) = model.area(region.area().max(0.0));
+                                            let cell = format!("{cell:.2} {cell_unit}");
                                             ui.label(
                                                 RichText::new(tf(
-                                                    "Boundary closed in {}: area {}, perimeter {}. It is demarcated in the view.",
-                                                    &[&dialog.phase, &area, &perimeter],
+                                                    "Boundary closed in {}: room area {}, perimeter {}; floor cell at the finished faces {}. It is demarcated in the view.",
+                                                    &[&dialog.phase, &area, &perimeter, &cell],
                                                 ))
                                                 .strong(),
                                             );
@@ -4743,7 +4776,7 @@ impl BimApp {
                                     if parts.len() > 1 {
                                         let total: f64 = parts.iter().map(|s| s.area).sum();
                                         let (total, unit) = model.area(total);
-                                        let room_area = room.boundary.as_ref().map_or(0.0, |r| r.area().max(0.0));
+                                        let room_area = room.measured.as_ref().map_or(0.0, |r| r.area().max(0.0));
                                         let (room_area, _) = model.area(room_area);
                                         let each: Vec<String> = parts
                                             .iter()
@@ -4771,8 +4804,8 @@ impl BimApp {
                                 }
                                 ScrollArea::vertical()
                                     .id_salt("room-merge-cut-surfaces")
-                                    .max_height(130.0)
-                                    .auto_shrink([false, false])
+                                    .max_height(96.0)
+                                    .auto_shrink([false, true])
                                     .show(ui, |ui| {
                                         if surfaces.is_empty() {
                                             ui.label(t(
@@ -4882,7 +4915,7 @@ impl BimApp {
                                     );
                                 } else if dialog.own {
                                     ui.label(RichText::new(t("This surface has its own composition.")).small().color(pal().muted));
-                                    if ui.button(t("Use the element's composition")).clicked() {
+                                    if ui.button(t("Restore Original Layers")).clicked() {
                                         dialog.own = false;
                                         dialog.layers = dialog.seed.clone();
                                     }
@@ -4910,11 +4943,11 @@ impl BimApp {
                                 ui.add_enabled_ui(editable, |ui| {
                                     ScrollArea::vertical()
                                         .id_salt("room-merge-cut-layers")
-                                        .max_height(240.0)
-                                        .auto_shrink([false, false])
+                                        .max_height(180.0)
+                                        .auto_shrink([false, true])
                                         .show(ui, |ui| {
                                             egui::Grid::new(("room-merge-cut-layers", id))
-                                                .num_columns(if strong { 7 } else { 6 })
+                                                .num_columns(if strong { 5 } else { 4 })
                                                 .striped(true)
                                                 .spacing(vec2(8.0, 4.0))
                                                 .show(ui, |ui| {
@@ -4924,8 +4957,6 @@ impl BimApp {
                                                         ui.label(RichText::new(t("Priority")).color(pal().muted));
                                                     }
                                                     let thickness = ui.label(RichText::new(t("Thickness (mm)")).color(pal().muted));
-                                                    ui.label(RichText::new(t("New")).color(pal().muted));
-                                                    ui.label(RichText::new(t("Demolish")).color(pal().muted));
                                                     ui.label("");
                                                     ui.end_row();
                                                     for (index, layer) in dialog.layers.iter_mut().enumerate() {
@@ -4974,28 +5005,6 @@ impl BimApp {
                                                             egui::DragValue::new(&mut layer.thickness).speed(0.5).range(0.0..=5000.0),
                                                         )
                                                         .labelled_by(thickness.id);
-                                                        let new = if layer.new {
-                                                            RichText::new(t("New")).color(ui.visuals().error_fg_color).strong()
-                                                        } else {
-                                                            RichText::new(t("New")).color(pal().muted)
-                                                        };
-                                                        ui.push_id(("room-merge-cut-new", id, index), |ui| ui.checkbox(&mut layer.new, new))
-                                                            .inner
-                                                            .on_hover_text(t(
-                                                                "New in this phase: shown in red here, existing work from the next phase. A layer laid where none like it stood is new without the mark",
-                                                            ));
-                                                        let demolish = if layer.demolished {
-                                                            RichText::new(t("Demolish")).color(ui.visuals().error_fg_color).strong()
-                                                        } else {
-                                                            RichText::new(t("Demolish")).color(pal().muted)
-                                                        };
-                                                        ui.push_id(("room-merge-cut-demolish", id, index), |ui| {
-                                                            ui.checkbox(&mut layer.demolished, demolish)
-                                                        })
-                                                        .inner
-                                                        .on_hover_text(t(
-                                                            "Demolished in this phase: shown in red here, gone from the next phase",
-                                                        ));
                                                         ui.horizontal(|ui| {
                                                             if ui
                                                                 .add_enabled(index > 0, egui::Button::new("↑").small())
@@ -7832,8 +7841,38 @@ impl BimApp {
             });
         }
         self.apply_component_change(ids, component_change);
+        if ids.len() == 1
+            && matches!(v["category"].as_str(), Some("floor" | "ceiling"))
+            && model.elements.get(ids[0]).is_some_and(|e| {
+                bimcraft_core::room_outline::regions_at(model, e, None)
+                    .is_some_and(|regions| regions.iter().any(|region| region.layers.is_some()))
+            })
+        {
+            // Which area this is, said: the element whole, while each room's
+            // cell — demarcated in the view on selection — has its own.
+            ui.label(
+                RichText::new(t(
+                    "Area above is the whole element. Each room's cell of it is demarcated in the view and named in Room Merge & Cut.",
+                ))
+                .small()
+                .color(pal().muted),
+            );
+        }
         if ids.len() == 1 && v["enclosed"] == json!(false) {
-            ui.label(RichText::new(t("Not enclosed: the walls around it don't close.")).color(pal().error));
+            // Redundant is not unenclosed: another room already has this
+            // space in the phase counted, and saying the walls don't close
+            // sent the designer looking for a gap that isn't there.
+            if let Some(other) = v["shares_space_with"].as_u64() {
+                ui.label(
+                    RichText::new(tf(
+                        "Redundant: room {} already has this space. Demolish or delete one of them, or part them with a room separation line.",
+                        &[&other.to_string()],
+                    ))
+                    .color(pal().error),
+                );
+            } else {
+                ui.label(RichText::new(t("Not enclosed: the walls around it don't close.")).color(pal().error));
+            }
         }
         if let Some(other) = select {
             self.selection = vec![other];

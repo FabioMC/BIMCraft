@@ -3026,10 +3026,10 @@ fn slab_solids(m: &Model, id: Id, e: &Element, omitted: Option<&BTreeSet<Id>>, p
             // Cut into regions by the rooms of this phase: a solid a region, in its own
             // top layer's texture where it has a composition of its own, and what no
             // region covers (under the walls) in the element's.
-            match crate::room_outline::regions_at(m, e, phase).filter(|_| f.shape.is_empty() && f.slope == 0.0) {
+            match crate::room_outline::regions_read(m, e, id, phase).filter(|_| f.shape.is_empty() && f.slope == 0.0) {
                 Some(regions) => {
                     let top = m.elevation(f.level) + m.floor_snapshot_at(f, phase).and_then(|c| c.top_offset).unwrap_or(f.offset);
-                    for region in regions {
+                    for region in &regions {
                         let layers = crate::room_outline::region_layers(m, e, region, phase);
                         let depth: f64 = layers.iter().map(|l| l.thickness.max(0.0)).sum();
                         let tex = layers.first().map_or(0, |l| skin(m, &l.material)) & TEXTURE;
@@ -3039,7 +3039,7 @@ fn slab_solids(m: &Model, id: Id, e: &Element, omitted: Option<&BTreeSet<Id>>, p
                         }
                     }
                     let depth = m.floor_depth_at(f, phase);
-                    for piece in crate::room_outline::remainder_pieces(&f.boundary, &f.openings, regions) {
+                    for piece in crate::room_outline::remainder_pieces(&f.boundary, &f.openings, &regions) {
                         let face: Vec<P3> = piece.iter().map(|q| [q.0, q.1, top - depth]).collect();
                         slabs(&mut out, m, id, SLAB, face, depth, floor_slab_tex(m, f, phase), omitted, &f.shaft_exclusions);
                     }
@@ -3154,10 +3154,10 @@ fn slab_solids(m: &Model, id: Id, e: &Element, omitted: Option<&BTreeSet<Id>>, p
             if !c.sloped() {
                 // Cut into regions by the rooms of this phase, as a floor is: a solid a
                 // region, in its own bottom layer's texture.
-                match crate::room_outline::regions_at(m, e, phase) {
+                match crate::room_outline::regions_read(m, e, id, phase) {
                     Some(regions) => {
                         let bottom = m.elevation(c.level) + m.ceiling_bottom_offset_at(c, phase);
-                        for region in regions {
+                        for region in &regions {
                             let layers = crate::room_outline::region_layers(m, e, region, phase);
                             let depth: f64 = layers.iter().map(|l| l.thickness.max(0.0)).sum();
                             let tex = layers.last().map_or(0, |l| skin(m, &l.material)) & TEXTURE;
@@ -3167,7 +3167,7 @@ fn slab_solids(m: &Model, id: Id, e: &Element, omitted: Option<&BTreeSet<Id>>, p
                             }
                         }
                         let depth = m.ceiling_depth_at(c, phase);
-                        for piece in crate::room_outline::remainder_pieces(&c.boundary, &c.openings, regions) {
+                        for piece in crate::room_outline::remainder_pieces(&c.boundary, &c.openings, &regions) {
                             let face: Vec<P3> = piece.iter().map(|q| [q.0, q.1, bottom]).collect();
                             slabs(&mut out, m, id, CEILING, face, depth, tex, omitted, &[]);
                         }

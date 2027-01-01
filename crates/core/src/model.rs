@@ -902,6 +902,13 @@ pub struct RoomSeparator {
     pub level: Guid,
     pub start: P2,
     pub end: P2,
+    /// Its phase and design option, like any other model element: a separator
+    /// drawn for the new construction divides that phase, not the existing
+    /// yard it was drawn over. None written, it was made in the first phase
+    /// and never taken down, as a file from before it carried parameters
+    /// reads — standing in every phase, exactly as it stood then.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, serde_json::Value>,
 }
 
 /// A named, simple closed property boundary in a level's plan. Points exclude the repeated closing corner. What may be built on
@@ -7462,6 +7469,7 @@ impl Element {
             | Element::Door(Opening { params, .. })
             | Element::Window(Opening { params, .. })
             | Element::Room(Room { params, .. })
+            | Element::RoomSeparator(RoomSeparator { params, .. })
             | Element::UnplacedRoom(crate::rooms::unplaced::UnplacedRoom { params, .. })
             | Element::Column(Column { params, .. })
             | Element::StructuralColumn(Column { params, .. })
@@ -7547,6 +7555,7 @@ impl Element {
             | Element::Door(Opening { params, .. })
             | Element::Window(Opening { params, .. })
             | Element::Room(Room { params, .. })
+            | Element::RoomSeparator(RoomSeparator { params, .. })
             | Element::UnplacedRoom(crate::rooms::unplaced::UnplacedRoom { params, .. })
             | Element::Column(Column { params, .. })
             | Element::StructuralColumn(Column { params, .. })
@@ -14039,6 +14048,66 @@ impl Model {
         Some((P2(placed.origin[0], placed.origin[1]), P2(u[0], u[1]), placed.origin[2]))
     }
 
+    /// How far a door's or window's sill rises in `phase` (none: the last) because
+    /// the room's floor cell it stands in finished thicker there than the slab
+    /// under it: the structure stays where it is and the build-up above it grows
+    /// up, as a wall's finish grows out from its core, so the threshold stands on
+    /// the finished floor of the cell, not buried under its layers or floating
+    /// over a thinner one. Derived from the one division the drawing and the
+    /// takeoff read, never written on the opening: an earlier phase, a cell with
+    /// the slab's own build-up and a door outside every cell keep the sill as
+    /// drawn. Where the two sides finished at different heights the higher
+    /// floor carries the threshold. A cell with no build-up at all is a shaft
+    /// the room opened; no floor stands there to carry a sill, and none is added.
+    pub fn opening_sill_rise_in_phase(&self, o: &Opening, phase: Option<&str>) -> f64 {
+        let Some(w) = self.wall(o.host) else { return 0.0 };
+        let Some(phase_name) = self.floor_phase(phase) else { return 0.0 };
+        let axis = walls::Axis::of(w);
+        let centre = axis.at(o.offset, 0.0);
+        let side = axis.tangent(o.offset).perp();
+        let half = self.wall_thickness_at(w, Some(phase_name)) / 2.0;
+        let above_structure = |layers: &[Layer]| -> f64 {
+            let mut total = 0.0;
+            for layer in layers {
+                if layer.function == Function::Structure {
+                    return total;
+                }
+                if !layer.demolished {
+                    total += layer.thickness;
+                }
+            }
+            total
+        };
+        let mut rise: Option<f64> = None;
+        for (id, e) in &self.elements {
+            let Element::Floor(f) = e else { continue };
+            // Only a slab a room has cut: no outline snapshot, no cell, no rise —
+            // and no division computed for every door in the project.
+            let Some(regions) = crate::room_outline::regions_at(self, e, Some(phase_name)) else { continue };
+            if !regions.iter().any(|region| region.layers.as_ref().is_some_and(|layers| !layers.is_empty())) {
+                continue;
+            }
+            if (self.floor_top_at(f, Some(phase_name)).z - self.own_base(w)).abs() > 300.0 {
+                continue;
+            }
+            let division = crate::room_outline::division(self, e, *id, phase_name);
+            let own = above_structure(&self.floor_layers_at(f, Some(phase_name)));
+            for sign in [1.0, -1.0] {
+                let point = centre + side * (sign * (half + 10.0));
+                let Some(region) = division.iter().find(|region| {
+                    region.layers.as_ref().is_some_and(|layers| !layers.is_empty())
+                        && geom::contains(&region.boundary, point)
+                        && !region.openings.iter().any(|opening| geom::contains(opening, point))
+                }) else {
+                    continue;
+                };
+                let cell = above_structure(&crate::room_outline::region_layers(self, e, region, Some(phase_name)));
+                rise = Some(rise.map_or(cell - own, |rise: f64| rise.max(cell - own)));
+            }
+        }
+        rise.unwrap_or(0.0)
+    }
+
     /// A door's or a window's family's axes in the model, as its pieces have them, the opening's flips taken already
     /// ([`Model::opening_local`]): its insertion point in the middle of its wall at `offset` along its line and `sill` up from
     /// its base, x along the wall there, y across it, z up; the family placed by its origin there
@@ -14074,7 +14143,7 @@ impl Model {
                 self.opening_origin(o),
             ));
         }
-        let sill = self.own_base(w) + o.sill;
+        let sill = self.own_base(w) + o.sill + self.opening_sill_rise_in_phase(o, phase);
         let across = if slanted || w.slant == 0.0 { sill } else { sill + self.opening_rise(o) / 2.0 };
         let axis = walls::Axis::of(w);
         let (at, u) = (axis.at(o.offset, walls::centre_in_phase(self, w, phase) + walls::lean(self, w, across)), axis.tangent(o.offset));
@@ -18534,7 +18603,7 @@ impl Model {
     pub(crate) fn bounding_lines_in_phase(&self, level: impl Key, index: Option<&walls::Index>, phase: Option<&str>) -> Vec<(P2, P2)> {
         let walls = self.wall_segments_in_phase(&level, index, true, phase);
         let mut lines: Vec<(P2, P2)> = walls.iter().map(|s| (s.start, s.end)).collect();
-        for (a, b) in self.separators(level) {
+        for (a, b) in self.separators_in_phase(level, phase) {
             let (start, end) = (to_centre(b, a, &walls), to_centre(a, b, &walls));
             lines.push((start, end));
             for (from, drawn, extended) in [(b, a, start), (a, b, end)] {
@@ -18562,7 +18631,7 @@ impl Model {
     /// phase does not bound a room yet, and one taken down in an earlier
     /// phase no longer does. Reading none as every phase at once left a
     /// demolished wall bounding rooms beside its replacement. A separator
-    /// stands in every phase, carrying no phase of its own.
+    /// stands where its own phase has it, as a wall does.
     pub(crate) fn standing_in_phase(&self, id: Id, phase: Option<&str>) -> bool {
         let at = match phase {
             Some(name) => crate::phasing::index(self, name),
@@ -18644,11 +18713,25 @@ impl Model {
             .collect()
     }
 
-    /// The room separation lines on `level`.
+    /// The room separation lines on `level` standing in the last phase.
     pub fn separators(&self, level: impl Key) -> Vec<(P2, P2)> {
+        self.separators_in_phase(level, None)
+    }
+
+    /// The room separation lines on `level` standing in `phase` (none: the
+    /// last phase): a separator made in a later phase does not divide this
+    /// one yet, and one taken down in an earlier phase no longer does, as a
+    /// wall bounds a room only while it stands there.
+    pub fn separators_in_phase(&self, level: impl Key, phase: Option<&str>) -> Vec<(P2, P2)> {
         let level = self.guid(level);
+        let at = match phase {
+            Some(name) => crate::phasing::index(self, name),
+            None => self.phases.len().checked_sub(1),
+        };
         let line = |e: &Element| match e {
-            Element::RoomSeparator(rs) if self.same(rs.level, level) => Some((rs.start, rs.end)),
+            Element::RoomSeparator(rs) if self.same(rs.level, level) && at.is_none_or(|at| crate::phasing::standing(self, e, at)) => {
+                Some((rs.start, rs.end))
+            }
             _ => None,
         };
         // What points at the level, from the lookup when it is made: in order of id, as among every element.
@@ -18812,7 +18895,7 @@ impl Model {
                 for o in self.bounding_columns_in_phase(level, phase) {
                     lines.extend(geom::ring_edges(&o));
                 }
-                let separators = extend_separators(&self.separators(level), &lines);
+                let separators = extend_separators(&self.separators_in_phase(level, phase), &lines);
                 lines.extend(separators);
                 lines
             }
@@ -18996,7 +19079,7 @@ impl Model {
             }
         }
         lines.extend(extra);
-        for (a, b) in self.separators(level) {
+        for (a, b) in self.separators_in_phase(level, phase) {
             let a = self.run_to_chosen(a, b, &chosen, reach).unwrap_or(a);
             let b = self.run_to_chosen(b, a, &chosen, reach).unwrap_or(b);
             lines.push((a, b));
@@ -24088,6 +24171,14 @@ pub(crate) fn extend_separators(separators: &[(P2, P2)], limits: &[(P2, P2)]) ->
         let extend = |from: P2, end: P2| -> (P2, Option<(P2, P2)>) {
             let way = (end - from).unit();
             if !way.is_finite() {
+                return (end, None);
+            }
+            // An end already on a limit is closed there: the yard separator
+            // drawn to the east wall's finished face met it exactly, and
+            // looking past it for something to join bent a diagonal connector
+            // to the next limit ahead, cutting a white wedge out of the room.
+            let own = |c: P2, d: P2| (c == from && d == end) || (c == end && d == from);
+            if limits.iter().chain(separators.iter()).any(|&(c, d)| !own(c, d) && geom::dist_to_segment(end, c, d) <= TOL) {
                 return (end, None);
             }
             let reach = 2000.0;
