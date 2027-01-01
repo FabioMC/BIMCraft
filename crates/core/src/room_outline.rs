@@ -3,7 +3,7 @@
 //! ([`OutlineSnapshot`]). Drawing a wall in a later phase across an existing floor divides it
 //! in that phase; demolishing or deleting the wall unites the regions again; moving the wall
 //! moves the frontier and each region keeps its own composition by the room it is. The cut is
-//! always at the rooms' finished faces, whatever measure the project takes room areas by.
+//! at the measure the project takes room areas by (Room Area Computation: centre line, finished face, or by wall).
 //! An open area needs no wall closed around it: the room separator that delimits it
 //! (ceramic at the barbecue, grass over the rest of the yard) bounds a room there, and
 //! that room is configured like any other — the command is centred on the room
@@ -22,9 +22,7 @@ use std::collections::BTreeMap;
 use crate::engine::Session;
 use crate::geom::{self, P2, Region};
 use crate::ids::Changed;
-use crate::model::{
-    Element, Function, Guid, Id, Layer, LayerStatus, MemberSide, Model, OutlineRegion, OutlineSnapshot, RoomArea, TOL, WallFace,
-};
+use crate::model::{Element, Function, Guid, Id, Layer, LayerStatus, MemberSide, Model, OutlineRegion, OutlineSnapshot, TOL, WallFace};
 use crate::phasing::{self, Status};
 
 /// The outline snapshots element `e` carries, where it is one that can: a floor, a ceiling
@@ -71,6 +69,30 @@ pub fn element_layers<'a>(m: &'a Model, e: &'a Element, phase: Option<&str>) -> 
         Element::Ceiling(c) => m.ceiling_layers_at(c, phase),
         Element::Wall(w) => m.wall_layers_at(w, phase),
         _ => Cow::Borrowed(&[]),
+    }
+}
+
+/// The build-up a slab region without one of its own inherits in `phase`, and the
+/// seed its editor starts from: the element's composition as its own editor seeds
+/// it, implicit structure and all. A generic type holds only its thickness and no
+/// layers, so inheriting the raw layers inherited nothing — the cell opened with
+/// no layers to edit from, and standing in the division it had no depth: applying
+/// one room's finish made every other room's floor vanish in 3D, a sheet of no
+/// thickness at the slab's top, while the remainder under the walls kept the
+/// type's depth. A snapshot standing demolished whole still seeds empty, as the
+/// element's editor has it; that emptiness is the designer's, not the type's.
+pub fn element_seed(m: &Model, e: &Element, phase: Option<&str>) -> Vec<Layer> {
+    let Some(phase) = m.floor_phase(phase) else { return element_layers(m, e, phase).into_owned() };
+    match e {
+        Element::Floor(f) => match m.types.floor.get(&f.type_name) {
+            Some(ty) => f.seeded_layers(&m.phases, phase, ty),
+            None => Vec::new(),
+        },
+        Element::Ceiling(c) => match m.types.ceiling.get(&c.type_name) {
+            Some(ty) => c.seeded_layers(&m.phases, phase, ty),
+            None => Vec::new(),
+        },
+        _ => element_layers(m, e, Some(phase)).into_owned(),
     }
 }
 
@@ -158,7 +180,7 @@ pub fn region_layers<'a>(m: &'a Model, e: &'a Element, region: &'a OutlineRegion
                 Cow::Borrowed(layers)
             }
         }
-        None => element_layers(m, e, phase),
+        None => Cow::Owned(element_seed(m, e, phase)),
     }
 }
 
@@ -372,7 +394,7 @@ pub fn region_statuses(m: &Model, e: &Element, region: &OutlineRegion, phase: Op
         // No snapshot written in this phase: a cell standing with layers of
         // its own still derives against the element's build-up here.
         return if room_cell && region.layers.is_some() {
-            crate::model::classify_layers(&layers, &element_layers(m, e, Some(phase)))
+            crate::model::classify_layers(&layers, &element_seed(m, e, Some(phase)))
         } else {
             vec![LayerStatus::Existing; layers.len()]
         };
@@ -396,6 +418,7 @@ pub fn region_statuses(m: &Model, e: &Element, region: &OutlineRegion, phase: Op
         })
     }) {
         Some(old) => region_layers(m, e, old, Some(before)),
+        None if region.span.is_none() => Cow::Owned(element_seed(m, e, Some(before))),
         None => element_layers(m, e, Some(before)),
     };
     crate::model::classify_layers(&layers, &previous)
@@ -467,8 +490,8 @@ pub fn refusal(m: &Model, e: &Element) -> Option<String> {
     }
 }
 
-/// A room of a level as a phase has it: its identity and its boundary at the finished faces
-/// of the walls standing in that phase.
+/// A room of a level as a phase has it: its identity and its boundary as the
+/// project measures rooms (Room Area Computation), of the walls standing then.
 struct RoomInPhase {
     guid: Guid,
     region: Region,
@@ -478,9 +501,10 @@ struct RoomInPhase {
     top: f64,
 }
 
-/// The rooms on `level` standing in the phase at `at`, each with its boundary at the
-/// finished faces then — always the finish, whatever measure the project takes room areas
-/// by, because a floor is cut where the finish face stands. Walls made in a later phase do
+/// The rooms on `level` standing in the phase at `at`, each with its boundary as
+/// the project measures rooms then — Room Area Computation is the project's to
+/// set (centre line, finished face, or by wall) and the division follows it,
+/// never a measure fixed here. Walls made in a later phase do
 /// not bound it yet and walls taken down in an earlier one no longer do; a wall demolished
 /// in this phase still stands in it, as it is drawn. (The rooms' own boundary in a phase,
 /// [`crate::rooms::Rooms::bound_in_phase`], follows the walls' compositions then but not
@@ -490,7 +514,7 @@ type RoomsInPhase = (Vec<RoomInPhase>, Vec<Vec<P2>>, Vec<(P2, P2)>);
 fn rooms_in_phase(m: &Model, level: Guid, at: usize) -> RoomsInPhase {
     let phase = m.phases.get(at).map(String::as_str);
     let rings: Vec<(Id, Vec<P2>)> = m
-        .room_rings_in_phase(level, RoomArea::Finish, None, phase)
+        .room_rings_in_phase(level, m.room_area, None, phase)
         .into_iter()
         .filter(|(id, _)| m.elements.get(*id).is_some_and(|e| phasing::standing(m, e, at)))
         .collect();
@@ -507,14 +531,15 @@ fn rooms_in_phase(m: &Model, level: Guid, at: usize) -> RoomsInPhase {
             _ => None,
         })
         .collect();
-    let mut limits: Vec<(P2, P2)> = rings.iter().flat_map(|(_, ring)| geom::ring_edges(ring)).collect();
-    for outline in m.bounding_columns_in_phase(level, phase) {
-        limits.extend(geom::ring_edges(&outline));
-    }
+    // The limits a separator's end runs on to are the lines the project
+    // measures rooms among in this phase — centre lines, finished faces or
+    // each wall's own — so a separator drawn to a face closes the division
+    // on the same base the room's boundary is found on.
+    let limits: Vec<(P2, P2)> = m.room_lines_in_phase(level, m.room_area, None, phase);
     let separators = crate::model::extend_separators(&raw, &limits);
     // Each room's boundary is the room's own, in this phase: the same
     // perimeter selecting the room demarcates, found among the walls,
-    // columns and separators standing then, at their finished faces then.
+    // columns and separators standing then, on the project's measure.
     // A parallel finding of it here diverged from the room's — the yard one
     // area here and two in the plan, a demolished room still taking the new
     // room's space — so there is one perimeter, the room's.
@@ -525,7 +550,7 @@ fn rooms_in_phase(m: &Model, level: Guid, at: usize) -> RoomsInPhase {
         if !m.same(r.level, level) || !phasing::standing(m, e, at) {
             continue;
         }
-        if let Ok(region) = look.bound_in_phase(r, RoomArea::Finish, phase)
+        if let Ok(region) = look.bound_in_phase(r, m.room_area, phase)
             && let Some(guid) = m.elements.guid(*id)
         {
             let (base, top) = m.room_span(r);
@@ -1357,7 +1382,8 @@ pub struct RoomSurface {
     pub held: bool,
 }
 
-/// The boundary of room `room_id` in `phase`, at the finished faces standing then:
+/// The boundary of room `room_id` in `phase`, on the project's Room Area
+/// Computation measure, of the walls standing then:
 /// what selecting the room demarcates in the view, so the area being configured is
 /// the area seen. None where no boundary closes it in that phase.
 pub fn room_boundary(m: &Model, room_id: Id, phase: &str) -> Option<Region> {
@@ -1503,7 +1529,7 @@ pub fn room_surfaces(m: &Model, room_id: Id, phase: &str) -> Vec<RoomSurface> {
                 let mine: Vec<&OutlineRegion> = regions.iter().filter(|region| region.room == Some(guid)).collect();
                 if let Some(region) = mine.iter().find(|region| region.has_own()).or_else(|| mine.first()) {
                     let snapshot_phase = outline_at(m, e, Some(phase)).map(|s| s.phase.as_str());
-                    let (own, layers) = region_seed(region, None, &element_layers(m, e, Some(phase)), snapshot_phase != Some(phase));
+                    let (own, layers) = region_seed(region, None, &element_seed(m, e, Some(phase)), snapshot_phase != Some(phase));
                     out.push(RoomSurface {
                         element: *id,
                         kind: if matches!(e, Element::Floor(_)) { RoomSurfaceKind::Floor } else { RoomSurfaceKind::Ceiling },

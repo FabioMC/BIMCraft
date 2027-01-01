@@ -1348,7 +1348,7 @@ msgstr "Мембрана"
 #: crates/core/src/commands.rs:37360
 #: crates/core/src/curtain.rs:336
 #: crates/core/src/family.rs:5737
-#: crates/core/src/model.rs:14248
+#: crates/core/src/model.rs:14260
 #: crates/core/src/quantities.rs:128
 #: crates/core/src/railings/starters.rs:173
 msgid "Metal"
@@ -2858,11 +2858,11 @@ msgstr "немає"
 msgid "spatial"
 msgstr "просторовий"
 
-#: crates/core/src/model.rs:18121
+#: crates/core/src/model.rs:18133
 msgid "{count} risers at {each} = {total}"
 msgstr "Підсходинок: {count} по {each} = {total}"
 
-#: crates/core/src/model.rs:18123
+#: crates/core/src/model.rs:18135
 msgid "{count} treads at {each} = {total}"
 msgstr "Проступів: {count} по {each} = {total}"
 

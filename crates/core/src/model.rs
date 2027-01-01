@@ -13442,6 +13442,17 @@ impl Model {
         }
     }
 
+    /// [`Model::sill_height`] as it stands in `phase` (none: the last): the drawn
+    /// sill plus what the room's floor cell there adds or takes away
+    /// ([`Model::opening_sill_rise_in_phase`]). The sill is a value of the phase —
+    /// a thicker finish in the new phase raises it there and leaves the earlier
+    /// phases' value standing — and this is the value Properties shows for the
+    /// phase of the view, not the drawn one alone.
+    pub fn sill_height_in_phase(&self, e: &Element, phase: Option<&str>) -> f64 {
+        let (Element::Door(o) | Element::Window(o)) = e else { return 0.0 };
+        self.sill_height(e) + self.opening_sill_rise_in_phase(o, phase)
+    }
+
     /// How high `e` is over the level it is on, mm, by its own base reference, the point its height setting measures: an
     /// opening's bottom, a wall's, a column's, a stair's or a mass's base, a floor's top and a ceiling's or a soffit's underside, a downspout's foot, a run's
     /// centre line at its lower end. None for what stands on no level.
@@ -14058,7 +14069,8 @@ impl Model {
     /// the slab's own build-up and a door outside every cell keep the sill as
     /// drawn. Where the two sides finished at different heights the higher
     /// floor carries the threshold. A cell with no build-up at all is a shaft
-    /// the room opened; no floor stands there to carry a sill, and none is added.
+    /// the room opened: nothing stands above the structure there, so the sill
+    /// settles by the slab's own build-up above it, as any thinner cell's does.
     pub fn opening_sill_rise_in_phase(&self, o: &Opening, phase: Option<&str>) -> f64 {
         let Some(w) = self.wall(o.host) else { return 0.0 };
         let Some(phase_name) = self.floor_phase(phase) else { return 0.0 };
@@ -14084,7 +14096,7 @@ impl Model {
             // Only a slab a room has cut: no outline snapshot, no cell, no rise —
             // and no division computed for every door in the project.
             let Some(regions) = crate::room_outline::regions_at(self, e, Some(phase_name)) else { continue };
-            if !regions.iter().any(|region| region.layers.as_ref().is_some_and(|layers| !layers.is_empty())) {
+            if !regions.iter().any(|region| region.layers.is_some()) {
                 continue;
             }
             if (self.floor_top_at(f, Some(phase_name)).z - self.own_base(w)).abs() > 300.0 {
@@ -14095,7 +14107,7 @@ impl Model {
             for sign in [1.0, -1.0] {
                 let point = centre + side * (sign * (half + 10.0));
                 let Some(region) = division.iter().find(|region| {
-                    region.layers.as_ref().is_some_and(|layers| !layers.is_empty())
+                    region.layers.is_some()
                         && geom::contains(&region.boundary, point)
                         && !region.openings.iter().any(|opening| geom::contains(opening, point))
                 }) else {
@@ -18909,26 +18921,41 @@ impl Model {
         self.cut_passages(level, phase, lines)
     }
 
-    /// The lines with a passage cut in each: a door type or family whose operation
-    /// is an opening with no leaf — a vão — joins the spaces either side into one
-    /// room, so the wall's boundary lines stop at its jambs and the jambs close
-    /// the wall's body either side of it. A door with a leaf cuts nothing: its
-    /// two rooms stay two, as a bathroom's does. Only a passage standing in
-    /// `phase` (none: the last) in a straight room-bounding wall of `level`,
-    /// its sill at the floor.
+    /// The lines with a passage cut in each: a door family or type whose operation
+    /// is an opening with no leaf — a cased opening, a vão — joins the spaces
+    /// either side into one room, so the wall's boundary lines stop at its jambs
+    /// and the jambs close the wall's body either side of it. A door with a leaf,
+    /// whatever its type, cuts nothing while it stands: the boundary runs through
+    /// its opening along the wall and its two rooms stay two, as a bathroom's
+    /// does; demolished in a phase, its leaf no longer divides that phase or the
+    /// ones after, and a new leaf divides from its own phase. A cased opening
+    /// demolished divides again from that phase, as an infilled vão does. Only a
+    /// passage in a straight room-bounding wall of `level`, its sill at the
+    /// floor; a vão in a curved wall does not join, a declared limit.
     fn cut_passages(&self, level: Guid, phase: Option<&str>, lines: Vec<(P2, P2)>) -> Vec<(P2, P2)> {
         let at = phase.and_then(|name| self.phases.iter().position(|p| p == name)).unwrap_or_else(|| self.phases.len().saturating_sub(1));
         // Each passage: its wall's start, unit axis, span along it, half thickness.
         let mut passages: Vec<(P2, P2, f64, f64, f64)> = Vec::new();
         for e in self.elements.values() {
             let Element::Door(o) = e else { continue };
-            if o.sill > 300.0
-                || !matches!(crate::phasing::status(self, e, at), Some(crate::phasing::Status::Existing | crate::phasing::Status::New))
-            {
+            if o.sill > 300.0 {
                 continue;
             }
             let Some(dims) = self.opening_type_in_phase(e, phase) else { continue };
-            if dims.operation != Some(Operation::Opening) || dims.width <= 0.0 {
+            if dims.width <= 0.0 {
+                continue;
+            }
+            // The leaf is read from the family or type's operation: Opening is
+            // no leaf at all; anything else — swing by default — is a leaf.
+            let standing =
+                matches!(crate::phasing::status(self, e, at), Some(crate::phasing::Status::Existing | crate::phasing::Status::New));
+            let leaf_gone =
+                matches!(crate::phasing::status(self, e, at), Some(crate::phasing::Status::Demolished | crate::phasing::Status::Temporary))
+                    || crate::phasing::value(self, e, crate::phasing::DEMOLISHED)
+                        .and_then(|name| crate::phasing::index(self, name))
+                        .is_some_and(|demolished| demolished < at);
+            let joins = if dims.operation == Some(Operation::Opening) { standing } else { leaf_gone };
+            if !joins {
                 continue;
             }
             let Some(w) = self.wall(o.host) else { continue };

@@ -5092,8 +5092,16 @@ impl BimApp {
                     if !matches!(element, Element::Floor(_) | Element::Ceiling(_)) {
                         continue;
                     }
-                    let Some(regions) = bimcraft_core::room_outline::regions_at(&model, element, Some(&view_phase)) else { continue };
-                    if !regions.iter().any(|region| region.layers.is_some()) {
+                    // The gate is the division as it stands, not a snapshot
+                    // with a composition of its own on this element: the
+                    // bedroom's floor is one element and the bathroom's
+                    // another, the own composition living on the bathroom's,
+                    // so gating on this element's snapshot left the bedroom's
+                    // pick showing only the slab's original outline while
+                    // selecting the room demarcated it right. A slab no room
+                    // cuts and no region finishes keeps its outline alone.
+                    let cells = bimcraft_core::room_outline::division(&model, element, *id, &view_phase);
+                    if !cells.iter().any(|region| region.room.is_some() || region.layers.is_some()) {
                         continue;
                     }
                     let accent = crate::curtain::picked_part_color();
@@ -5105,7 +5113,7 @@ impl BimApp {
                     // original outline across both rooms. A cell of its own
                     // stands stronger; the rest still read as the virtual
                     // floors they are, each by its room's perimeter.
-                    for region in bimcraft_core::room_outline::division(&model, element, *id, &view_phase).iter() {
+                    for region in &cells {
                         let strength = if region.layers.is_some() { 1.0 } else { 0.55 };
                         let mut mesh = Mesh::default();
                         for ring in bimcraft_core::room_outline::region_pieces(region) {
@@ -5118,9 +5126,14 @@ impl BimApp {
                             }
                         }
                         p.add(Shape::mesh(mesh));
-                        let pts: Vec<Pos2> = region.boundary.iter().map(|q| pos(rect.min, view.px(*q))).collect();
-                        p.add(Shape::closed_line(pts.clone(), Stroke::new(8.0, accent.gamma_multiply(0.35 * strength))));
-                        p.add(Shape::closed_line(pts, Stroke::new(3.5, accent.gamma_multiply(strength))));
+                        // The cell's openings outlined too, as a selected
+                        // room's holes are: the bathroom cut out of the
+                        // bedroom's cell is part of its perimeter.
+                        for ring in std::iter::once(&region.boundary).chain(&region.openings) {
+                            let pts: Vec<Pos2> = ring.iter().map(|q| pos(rect.min, view.px(*q))).collect();
+                            p.add(Shape::closed_line(pts.clone(), Stroke::new(8.0, accent.gamma_multiply(0.35 * strength))));
+                            p.add(Shape::closed_line(pts, Stroke::new(3.5, accent.gamma_multiply(strength))));
+                        }
                     }
                 }
             }
@@ -5173,9 +5186,11 @@ impl BimApp {
                                 }
                             }
                             p.add(Shape::mesh(mesh));
-                            let pts: Vec<egui::Pos2> = region.boundary.iter().map(|q| pos(rect.min, view.px(*q))).collect();
-                            p.add(Shape::closed_line(pts.clone(), Stroke::new(8.0, accent.gamma_multiply(0.35))));
-                            p.add(Shape::closed_line(pts, Stroke::new(3.5, accent)));
+                            for ring in std::iter::once(&region.boundary).chain(&region.openings) {
+                                let pts: Vec<egui::Pos2> = ring.iter().map(|q| pos(rect.min, view.px(*q))).collect();
+                                p.add(Shape::closed_line(pts.clone(), Stroke::new(8.0, accent.gamma_multiply(0.35))));
+                                p.add(Shape::closed_line(pts, Stroke::new(3.5, accent)));
+                            }
                             if anchor.is_none() && !region.boundary.is_empty() {
                                 let c = geom::centroid(&region.boundary);
                                 anchor = Some(pos(rect.min, view.px(c)));

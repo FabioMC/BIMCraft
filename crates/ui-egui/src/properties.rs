@@ -222,7 +222,10 @@ fn room_surface_enter(model: &Model, room: Id, phase: &str, key: &RoomSurfaceKey
             bimcraft_core::room_outline::wall_face_seed(&bimcraft_core::room_outline::element_layers(model, element, Some(phase)), face)
         }
         (RoomSurfaceKind::Member(side), Some(element)) => model.member_layers_at(element, Some(phase), side).into_owned(),
-        (_, Some(element)) => bimcraft_core::room_outline::element_layers(model, element, Some(phase)).into_owned(),
+        // A slab surface inherits the element's build-up as its own editor seeds
+        // it, implicit structure and all: a generic type's raw layers are empty,
+        // and seeding from them opened the surface with no layers to edit from.
+        (_, Some(element)) => bimcraft_core::room_outline::element_seed(model, element, Some(phase)),
         _ => surface.layers.clone(),
     };
     match dialog.edits.iter().find(|edit| edit.room == room && edit.phase == phase && edit.key == *key) {
@@ -4713,24 +4716,26 @@ impl BimApp {
                                     ui.label(tf("{} — {}, in {}", &[&room.label, status, &dialog.phase]));
                                     match &room.boundary {
                                         Some(region) => {
-                                            // Two areas, each named: the room's, as the
-                                            // project measures it and its tag shows it,
-                                            // and the floor cell's at the finished
-                                            // faces, where the slab is cut. They differ
-                                            // where Room Area Computation is not at the
-                                            // finish — the sample house read 38.00 m² on
-                                            // the tag and 34.91 m² here, both right,
-                                            // neither named.
+                                            // Two areas, each named on the base the
+                                            // project measures rooms by (Room Area
+                                            // Computation): the room's, as its tag
+                                            // shows it, and the floor cell's, where
+                                            // the slab is cut on that same base.
                                             let measured = room.measured.as_ref().unwrap_or(region);
                                             let (area, unit) = model.area(measured.area().max(0.0));
                                             let area = format!("{area:.2} {unit}");
                                             let perimeter = model.length(measured.perimeter());
                                             let (cell, cell_unit) = model.area(region.area().max(0.0));
                                             let cell = format!("{cell:.2} {cell_unit}");
+                                            let base = match model.room_area {
+                                                bimcraft_core::model::RoomArea::Centre => t("at the wall centre lines"),
+                                                bimcraft_core::model::RoomArea::Finish => t("at the finished faces"),
+                                                bimcraft_core::model::RoomArea::Wall => t("by wall"),
+                                            };
                                             ui.label(
                                                 RichText::new(tf(
-                                                    "Boundary closed in {}: room area {}, perimeter {}; floor cell at the finished faces {}. It is demarcated in the view.",
-                                                    &[&dialog.phase, &area, &perimeter, &cell],
+                                                    "Boundary closed in {}: room area {}, perimeter {}; floor cell {} {}. It is demarcated in the view.",
+                                                    &[&dialog.phase, &area, &perimeter, base, &cell],
                                                 ))
                                                 .strong(),
                                             );
@@ -7291,12 +7296,36 @@ impl BimApp {
         self.section_reference(ui, model, id);
         let all = self.elements_json(model, ids);
         let Some(first) = all.first().map(Arc::clone) else { return };
-        let v: serde_json::Map<String, Value> = rows
+        let mut v: serde_json::Map<String, Value> = rows
             .iter()
             .map(|r| (r.1, r.3))
             .chain([("top_level", Shown), ("enclosed", Shown), ("host", Shown), ("family", Shown)])
             .map(|(k, kind)| (k.to_string(), combined_field(&all, k, kind)))
             .collect();
+        // A door's or window's Sill Height is a value of the phase: the room's
+        // floor cell under it may finish thicker in the view's phase than the
+        // slab, and the threshold stands on that finished floor there, the
+        // earlier phases keeping theirs. Properties shows the sill as it
+        // stands in the view's phase, not the drawn value alone; typing one
+        // sets it as it stands there (see the change below).
+        let view_phase = self.graphics_now().phase.filter(|phase| model.phases.contains(phase)).or_else(|| model.phases.last().cloned());
+        let sill_rise = |id: &Id| match model.elements.get(*id) {
+            Some(Element::Door(o) | Element::Window(o)) => model.opening_sill_rise_in_phase(o, view_phase.as_deref()),
+            _ => 0.0,
+        };
+        if rows.iter().any(|r| r.1 == "sill")
+            && ids.iter().all(|id| matches!(model.elements.get(*id), Some(Element::Door(_) | Element::Window(_))))
+        {
+            let effective: Vec<f64> =
+                ids.iter().filter_map(|id| model.elements.get(*id).map(|e| model.sill_height_in_phase(e, view_phase.as_deref()))).collect();
+            v.insert(
+                "sill".into(),
+                match effective.first().filter(|one| effective.iter().all(|other| other == *one)) {
+                    Some(one) => json!(one),
+                    None => Value::Null,
+                },
+            );
+        }
         let v = Value::Object(v);
         let levels: Vec<String> = model.levels().iter().map(|(_, l)| l.name.clone()).collect();
         // What an element points at is in its JSON as a GUID, or as an id for the one beside it.
@@ -7903,6 +7932,20 @@ impl BimApp {
         }
         match change {
             Some((key, Ok(val))) => {
+                // A Sill Height typed is the sill as it stands in the view's
+                // phase, room floor and all: the drawn sill each opening keeps
+                // is that less what its cell adds there, so the phase typed in
+                // stands at the value typed and the rise stays derived from
+                // the division, phase by phase.
+                if key == "sill"
+                    && let Some(entered) = val.as_f64()
+                    && ids.iter().any(|id| sill_rise(id) != 0.0)
+                {
+                    for id in ids {
+                        self.run("modify", json!({"ids": [id], "sill": entered - sill_rise(id)}));
+                    }
+                    return;
+                }
                 // A toposolid's Flat Bottom: ticked, its bottom is level where its lowest point's is now; unticked, it
                 // follows its top again.
                 let (key, val) = match (key, val.as_bool()) {
