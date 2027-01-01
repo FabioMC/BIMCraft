@@ -531,9 +531,9 @@ msgid "Demand Factor"
 msgstr ""
 
 #: crates/core/src/phasing.rs:119
-#: crates/core/src/phasing.rs:275
-#: crates/core/src/phasing.rs:282
-#: crates/core/src/phasing.rs:316
+#: crates/core/src/phasing.rs:284
+#: crates/core/src/phasing.rs:291
+#: crates/core/src/phasing.rs:325
 #: crates/core/src/site/graded.rs:83
 msgid "Demolition"
 msgstr "Abbruch"
@@ -1347,7 +1347,7 @@ msgstr "Membran"
 #: crates/core/src/commands.rs:37357
 #: crates/core/src/curtain.rs:336
 #: crates/core/src/family.rs:5737
-#: crates/core/src/model.rs:14172
+#: crates/core/src/model.rs:14179
 #: crates/core/src/quantities.rs:128
 #: crates/core/src/railings/starters.rs:173
 msgid "Metal"
@@ -2852,11 +2852,11 @@ msgstr "keine"
 msgid "spatial"
 msgstr ""
 
-#: crates/core/src/model.rs:18045
+#: crates/core/src/model.rs:18052
 msgid "{count} risers at {each} = {total}"
 msgstr ""
 
-#: crates/core/src/model.rs:18047
+#: crates/core/src/model.rs:18054
 msgid "{count} treads at {each} = {total}"
 msgstr ""
 

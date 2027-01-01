@@ -465,117 +465,43 @@ fn rooms_in_phase(m: &Model, level: Guid, at: usize) -> RoomsInPhase {
     let rings: Vec<(Id, Vec<P2>)> = m
         .room_rings_in_phase(level, RoomArea::Finish, None, phase)
         .into_iter()
-        .filter(|(id, _)| m.elements.get(*id).is_some_and(|e| phasing::status(m, e, at).is_some()))
+        .filter(|(id, _)| m.elements.get(*id).is_some_and(|e| phasing::standing(m, e, at)))
         .collect();
-    let mut lines: Vec<(P2, P2)> = rings.iter().flat_map(|(_, ring)| geom::ring_edges(ring)).collect();
-    // A room separator standing then: it bounds a room here, and it also cuts a floor or
-    // a ceiling into finish regions where no room is closed on either side. It is drawn
-    // to the limit the Room tool shows — a wall's centre line, its finished face, or
-    // short of either by the snap that placed it — so each end is run on to the first
-    // wall face or separator it meets, as the room plan runs it to the centre line:
-    // measured at the finished faces, an end stopping at the face or just short of it
-    // left the two areas one face here while the plan already showed two rooms, and
-    // the later room was redundant with no surfaces to configure.
-    let mut separators: Vec<(P2, P2)> = Vec::new();
-    for (_, e) in &m.elements {
-        if let Element::RoomSeparator(rs) = e
-            && m.same(rs.level, level)
-            && phasing::status(m, e, at).is_some()
-        {
-            separators.push((rs.start, rs.end));
-        }
-    }
-    // A column standing in the corner is a limit too: the yard's separator
-    // is drawn to the finished face of the column at its north end, offset
-    // from it by the finish, and running the end straight on past the
-    // column's corner left a corridor open round it — the two areas stayed
-    // one face and the finish was applied over the whole yard.
-    for outline in m.bounding_columns(level) {
-        lines.extend(geom::ring_edges(&outline));
-    }
-    let wall_edges: Vec<(P2, P2)> = lines.clone();
-    let extended: Vec<(P2, P2)> = separators
-        .iter()
-        .map(|&(a, b)| {
-            let extend = |from: P2, end: P2| {
-                let way = (end - from).unit();
-                if !way.is_finite() {
-                    return end;
-                }
-                let reach = 2000.0;
-                let hit = wall_edges
-                    .iter()
-                    .chain(separators.iter())
-                    .filter_map(|&(c, d)| geom::crossing(end, end + way * reach, c, d).map(|t| t * reach))
-                    .filter(|d| *d > TOL)
-                    .min_by(f64::total_cmp);
-                // No segment crossed: the end may still have been drawn to a
-                // limit whose segment stops short of this line — the yard's
-                // separator ending 155 mm south of the horizontal separator
-                // whose own end stops 105 mm west of it, each drawn to the
-                // other and neither crossing it. The room plan closes that
-                // corner; here the two areas stayed one face, the later room
-                // redundant, and the floor's old total region stood. Run the
-                // end on to that limit's line where the meeting point is near
-                // the segment's end — drawn to it, offset by the snap — and
-                // no further: a limit far past its end is an opening, not a
-                // corner stopping short.
-                if let Some(d) = hit {
-                    // Just into the wall it meets, so the face closes at its face.
-                    return end + way * (d + 10.0);
-                }
-                // No segment crossed: the end was drawn to a limit whose
-                // segment stops short of this line, beside its corner — the
-                // yard's separator ending south-west of the column it meets,
-                // offset by the finish. Running straight on past that corner
-                // leaves the gap beside it open and the areas one face.
-                // Close to the nearest point of a limit ahead of the end,
-                // within the snap a drawn end stops short by: a limit
-                // further off is an opening, not a corner stopping short.
-                wall_edges
-                    .iter()
-                    .chain(separators.iter())
-                    .filter_map(|&(c, d)| {
-                        let axis = d - c;
-                        let t = if axis.dot(axis) > 0.0 { ((end - c).dot(axis) / axis.dot(axis)).clamp(0.0, 1.0) } else { 0.0 };
-                        let near = c + axis * t;
-                        let gap = near - end;
-                        (gap.dot(way) > TOL && gap.length() <= 300.0).then_some((gap.length(), near))
-                    })
-                    .min_by(|a, b| a.0.total_cmp(&b.0))
-                    .map_or(end, |(_, near)| near)
-            };
-            (extend(b, a), extend(a, b))
+    // The separators standing here — every one, a separator carrying no phase
+    // of its own — with each end run on to the finished face it meets, as
+    // the room plan runs it: a separator is a limit wherever it is drawn,
+    // and it cuts a floor or a ceiling into finish regions where no room is
+    // closed on either side.
+    let raw: Vec<(P2, P2)> = m
+        .elements
+        .values()
+        .filter_map(|e| match e {
+            Element::RoomSeparator(rs) if m.same(rs.level, level) => Some((rs.start, rs.end)),
+            _ => None,
         })
         .collect();
-    lines.extend(extended.iter().copied());
-    let separators = extended;
-    let faces = geom::Faces::new(geom::faces(&lines, TOL));
+    let mut limits: Vec<(P2, P2)> = rings.iter().flat_map(|(_, ring)| geom::ring_edges(ring)).collect();
+    for outline in m.bounding_columns_in_phase(level, phase) {
+        limits.extend(geom::ring_edges(&outline));
+    }
+    let separators = crate::model::extend_separators(&raw, &limits);
+    // Each room's boundary is the room's own, in this phase: the same
+    // perimeter selecting the room demarcates, found among the walls,
+    // columns and separators standing then, at their finished faces then.
+    // A parallel finding of it here diverged from the room's — the yard one
+    // area here and two in the plan, a demolished room still taking the new
+    // room's space — so there is one perimeter, the room's.
+    let look = crate::rooms::Rooms::new(m);
     let mut rooms = Vec::new();
     for (id, e) in &m.elements {
         let Element::Room(r) = e else { continue };
-        if !m.same(r.level, level) || phasing::status(m, e, at).is_none() {
+        if !m.same(r.level, level) || !phasing::standing(m, e, at) {
             continue;
         }
-        let region = match &r.kept {
-            Some(k) => k.at(RoomArea::Finish).cloned(),
-            None => {
-                if rings.iter().any(|(_, ring)| geom::contains(ring, r.point)) {
-                    None
-                } else {
-                    faces.region_in(r.point, TOL)
-                }
-            }
-        };
-        if let Some(region) = region {
-            // Two rooms cannot share a space: the one placed later is redundant there, as
-            // a plan has it, and the space is the first room's.
-            if rooms.iter().any(|o: &RoomInPhase| crate::model::region_holds(&o.region, r.point)) {
-                continue;
-            }
-            if let Some(guid) = m.elements.guid(*id) {
-                rooms.push(RoomInPhase { guid, region });
-            }
+        if let Ok(region) = look.bound_in_phase(r, RoomArea::Finish, phase)
+            && let Some(guid) = m.elements.guid(*id)
+        {
+            rooms.push(RoomInPhase { guid, region });
         }
     }
     (rooms, rings.into_iter().map(|(_, ring)| ring).collect(), separators)
@@ -743,7 +669,14 @@ fn wall_regions(m: &Model, id: Id, e: &Element, at: usize) -> Result<Vec<Outline
     for (level_id, e) in &m.elements {
         let Element::Level(_) = e else { continue };
         let Some(guid) = m.elements.guid(*level_id) else { continue };
-        if !m.room_bounding(w, guid) {
+        // The levels whose rooms it can face: those it bounds at the
+        // computation height, and those whose height it spans — a wall
+        // whose top stops under the computation height still faces the
+        // room beside it, and reading only the first left its face out of
+        // the room's surfaces, its finish not the designer's to change
+        // for the space the room comprises.
+        let z = m.elevation(guid);
+        if !m.room_bounding(w, guid) && !(m.base_z(w) <= z + 1200.0 && m.top_z(w) > z) {
             continue;
         }
         for room in rooms_in_phase(m, guid, at).0 {
@@ -763,7 +696,7 @@ fn wall_regions(m: &Model, id: Id, e: &Element, at: usize) -> Result<Vec<Outline
         }
     };
     for (other_id, other) in &m.elements {
-        if *other_id == id || phasing::status(m, other, at).is_none() {
+        if *other_id == id || !phasing::standing(m, other, at) {
             continue;
         }
         match other {
@@ -1436,7 +1369,14 @@ pub fn room_surfaces(m: &Model, room_id: Id, phase: &str) -> Vec<RoomSurface> {
                 }
             }
             Element::Wall(w) => {
-                if refusal(m, e).is_some() || !m.room_bounding(w, room.level) {
+                // A wall facing this room: its height overlaps the room's,
+                // whatever level it was drawn on and whether its top reaches
+                // the computation height — the face against the room is
+                // listed and editable for the stretch the room comprises,
+                // its outside finish standing as it is. A wall of the
+                // storey above, over the same footprint, does not overlap
+                // and is not this room's.
+                if refusal(m, e).is_some() || m.top_z(w) <= base + TOL || m.base_z(w) >= top - TOL {
                     continue;
                 }
                 let regions = division_for_room(m, e, *id, phase, guid);

@@ -4589,16 +4589,19 @@ impl BimApp {
         // the room and the surface light in the view behind it, so the
         // window must leave the project in sight, not cover it. The old
         // 1280 default stretched over nearly the whole screen.
+        // No more than a quarter of the screen: half its width by half its
+        // height, so the project and the mark in it stay in sight beside
+        // the screen, not under it. The columns scroll in themselves.
         let screen = ctx.content_rect().size();
-        let max_width = (screen.x - 32.0).max(320.0);
-        let max_height = (screen.y - 32.0).max(320.0);
-        let want_width = 900.0 + if strong { typeprops::PRIORITY } else { 0.0 };
+        let max_width = (screen.x / 2.0).max(320.0);
+        let max_height = (screen.y / 2.0).max(300.0);
+        let want_width = max_width;
         egui::Window::new(t("Room Merge & Cut"))
             .id(UiId::unique("room-merge-cut-window"))
             .open(&mut open)
-            .default_size(vec2(want_width.min(max_width), 540.0_f32.min(max_height)))
-            .min_size(vec2(760.0_f32.min(max_width), 420.0_f32.min(max_height)))
-            .max_size(vec2((980.0 + if strong { typeprops::PRIORITY } else { 0.0 }).min(max_width), 660.0_f32.min(max_height)))
+            .default_size(vec2(want_width, max_height))
+            .min_size(vec2(520.0_f32.min(max_width), 360.0_f32.min(max_height)))
+            .max_size(vec2(max_width, max_height))
             .frame(crate::popup::studio_frame(ctx))
             .show(ctx, |ui| {
                 // The lettering and buttons of the Edit Instance Composition
@@ -4649,7 +4652,7 @@ impl BimApp {
                             // screen, and no others, with step 1 — the area and
                             // its perimeter — under the list, in this column.
                             ui.vertical(|ui| {
-                                ui.set_width(300.0);
+                                ui.set_width((ui.available_width() * 0.42).clamp(220.0, 300.0));
                                 ui.label(RichText::new(t("Rooms")).strong());
                                 ui.label(RichText::new(tf("in {}", &[&view_title])).small().color(pal().muted));
                                 // The rooms of this view alone, in a combo as the
@@ -4840,7 +4843,7 @@ impl BimApp {
                                 }
                                 ScrollArea::vertical()
                                     .id_salt("room-merge-cut-surfaces")
-                                    .max_height(170.0)
+                                    .max_height(130.0)
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
                                         if surfaces.is_empty() {
@@ -4849,7 +4852,19 @@ impl BimApp {
                                             ));
                                         }
                                         let mut group = "";
+                                        let mut shown_slab: Vec<RoomSurfaceKind> = Vec::new();
                                         for surface in &surfaces {
+                                            // The room's floor is one surface, in however
+                                            // many elements, and its ceiling likewise:
+                                            // one row each, the parts' areas summed and
+                                            // their ids named, every part lit together
+                                            // and the finishing applied to all of them.
+                                            if matches!(surface.kind, RoomSurfaceKind::Floor | RoomSurfaceKind::Ceiling) {
+                                                if shown_slab.contains(&surface.kind) {
+                                                    continue;
+                                                }
+                                                shown_slab.push(surface.kind);
+                                            }
                                             let heading = match surface.kind {
                                                 RoomSurfaceKind::Floor => "Floor",
                                                 RoomSurfaceKind::Ceiling => "Ceiling",
@@ -4862,6 +4877,17 @@ impl BimApp {
                                             }
                                             let key = RoomSurfaceKey::of(surface);
                                             let mut label = room_surface_label(model, surface);
+                                            if matches!(surface.kind, RoomSurfaceKind::Floor | RoomSurfaceKind::Ceiling) {
+                                                let parts: Vec<&RoomSurface> =
+                                                    surfaces.iter().filter(|s| s.kind == surface.kind).collect();
+                                                if parts.len() > 1 {
+                                                    let total: f64 = parts.iter().map(|s| s.area).sum();
+                                                    let (total, unit) = model.area(total);
+                                                    let ids: Vec<String> =
+                                                        parts.iter().map(|s| format!("#{}", s.element)).collect();
+                                                    label = format!("{label} + {} — {total:.2} {unit} together", ids[1..].join(" + "));
+                                                }
+                                            }
                                             if dialog.edits.iter().any(|edit| {
                                                 edit.room == id && edit.phase == dialog.phase && edit.key == key && edit.layers.is_some()
                                             }) || (dialog.surface.as_ref() == Some(&key) && dialog.own)
@@ -4894,7 +4920,7 @@ impl BimApp {
                             ui.separator();
                             // Finishing: the layers of the surface picked.
                             ui.vertical(|ui| {
-                                ui.set_width((ui.available_width() - 16.0).max(440.0));
+                                ui.set_width((ui.available_width() - 16.0).max(280.0));
                                 ui.label(RichText::new(t("Finishing")).strong());
                                 match &current {
                                     Some(room) if closed => {

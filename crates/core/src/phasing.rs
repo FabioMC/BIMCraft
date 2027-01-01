@@ -239,6 +239,15 @@ pub fn status(m: &Model, e: &Element, at: usize) -> Option<Status> {
 }
 
 /// What is made in the phase at `created` and taken down in the one at `demolished` is in the phase at `at`.
+/// Whether `e` stands in the phase at `at`: a status there, or a room separator,
+/// which carries no parameters and so no phase of its own — it bounds a room in
+/// every phase, as the room plan has always read it. Reading a separator's
+/// status alone left it out of every phase, so no separator ever divided a
+/// room's finishes: the yard stayed one area however it was delimited.
+pub fn standing(m: &Model, e: &Element, at: usize) -> bool {
+    matches!(e, Element::RoomSeparator(_)) || status(m, e, at).is_some()
+}
+
 pub fn status_at(created: usize, demolished: Option<usize>, at: usize) -> Option<Status> {
     if created > at {
         return None;

@@ -1165,3 +1165,39 @@ fn a_wall_on_another_level_bounding_the_room_is_listed() {
         finishes(&mut s, room, "Existing").into_iter().filter(|x| x["surface"].as_str().is_some_and(|w| w.starts_with("wall"))).collect();
     assert!(walls.len() >= 4, "every bounding wall listed: {walls:?}");
 }
+
+#[test]
+fn a_demolished_existing_room_does_not_take_the_new_rooms_space() {
+    // Fabio's hypothesis: a room existing in Existing, demolished in the
+    // demolition, and a new room placed in the new construction over the
+    // same ground — the system must understand the first was demolished,
+    // as it does a demolished door or window, and the new room is the
+    // room of its phase, with its surfaces to configure.
+    let mut s = Session::new();
+    let (floor, living, _bath) = slab(&mut s);
+    run(&mut s, "renovation", json!({"status": "demolished", "ids": [living]}));
+    run(&mut s, "phase", json!({"now": "New Construction"}));
+    let new_room = id(&run(&mut s, "room", json!({"point": [2000, 3000], "name": "Living new"})));
+    // The new room bounds in New Construction and its floor is listed.
+    let floor_surface = surface(&mut s, new_room, "New Construction", "floor");
+    assert_eq!(floor_surface["element"], floor);
+    near(&floor_surface["area_m2"], 43.89);
+    // The demolished room has no surfaces in New Construction.
+    assert!(finishes(&mut s, living, "New Construction").is_empty());
+    // And the new room has none in Existing, where the old one stands.
+    assert!(finishes(&mut s, new_room, "Existing").is_empty());
+    assert!(!finishes(&mut s, living, "Existing").is_empty());
+}
+
+#[test]
+fn a_separator_meets_the_finished_face_of_the_walls_layers_in_the_phase() {
+    // The separator drawn to the wall's centre line: measured at the
+    // finished faces, its end runs on to the face the wall's layers in
+    // the phase give it, so the two areas are two rooms and the floor
+    // is cut along the separator, not left one area.
+    let mut s = Session::new();
+    let (floor, barbecue, north, east) = yard_rooms(&mut s);
+    let _ = (barbecue, north);
+    near(&surface(&mut s, east, "New Construction", "floor")["area_m2"], 30.81);
+    assert_eq!(regions(&mut s, floor, "New Construction").len(), 3);
+}

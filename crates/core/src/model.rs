@@ -13543,6 +13543,12 @@ impl Model {
     /// the level's Computation Height. A structural column bounds by its finished face in the last phase, as a wall bounds
     /// by its layers: a room has no phase of its own, so the last phase is the one it is read in.
     pub fn bounding_columns(&self, level: impl Key) -> Vec<Vec<P2>> {
+        self.bounding_columns_in_phase(level, None)
+    }
+
+    /// [`Model::bounding_columns`] of the columns standing in `phase`, their
+    /// finished outline then: a column made later does not bound a room yet.
+    pub(crate) fn bounding_columns_in_phase(&self, level: impl Key, phase: Option<&str>) -> Vec<Vec<P2>> {
         let level = self.guid(level);
         let z = self.elevation(level) + self.level(level).map_or(CUT_HEIGHT, |l| l.computation_height);
         // In order of id, the columns and the structural ones: from the lookup when it is made, those whose heights reach z.
@@ -13564,9 +13570,10 @@ impl Model {
             }
         }
         ids.into_iter()
+            .filter(|id| self.standing_in_phase(*id, phase))
             .filter_map(|id| self.elements.get(id))
             .filter(|e| matches!(e, Element::Column(c) | Element::StructuralColumn(c) if c.room_bounding && self.column_spans(e, z)))
-            .map(|e| self.column_finished_outline(e, None))
+            .map(|e| self.column_finished_outline(e, phase))
             .filter(|o| o.len() >= 3)
             .collect()
     }
@@ -18550,6 +18557,16 @@ impl Model {
 
     /// The walls that bound the rooms of `level` (with `rooms`, those whose Room Bounding is on), by id.
     /// (Those whose heights reach the rooms' height, from the lookup when it is made; else among every element.)
+    /// Whether element `id` stands in `phase` (`None`: as always, every one):
+    /// a wall made in a later phase does not bound a room yet, and one taken
+    /// down in an earlier phase no longer does. A separator stands in every
+    /// phase, carrying no phase of its own.
+    pub(crate) fn standing_in_phase(&self, id: Id, phase: Option<&str>) -> bool {
+        let Some(name) = phase else { return true };
+        let Some(at) = crate::phasing::index(self, name) else { return true };
+        self.elements.get(id).is_some_and(|e| crate::phasing::standing(self, e, at))
+    }
+
     pub(crate) fn bounding_walls<'a>(&'a self, level: &'a impl Key, rooms: bool) -> impl Iterator<Item = Id> + 'a {
         let up = self.level(level).map_or(CUT_HEIGHT, |l| l.computation_height);
         let candidates: Box<dyn Iterator<Item = Id> + 'a> = match self.derived.made(&self.elements) {
@@ -18568,6 +18585,7 @@ impl Model {
         let keep = |w: &Wall| self.bounding(w, level) && (!rooms || w.room_bounding);
         let walls: Vec<(Id, f64, bool)> = self
             .bounding_walls(&level, rooms)
+            .filter(|id| self.standing_in_phase(*id, phase))
             .filter_map(|id| {
                 let wall = self.wall(id)?;
                 Some((id, self.wall_thickness_at(wall, phase) / 2.0, wall.arc == 0.0))
@@ -18616,6 +18634,7 @@ impl Model {
     ) -> Vec<(P2, P2)> {
         let keep = |w: &Wall| self.bounding(w, level) && (!rooms || w.room_bounding);
         self.bounding_walls(&level, rooms)
+            .filter(|id| self.standing_in_phase(*id, phase))
             .flat_map(|id| geom::ring_edges(&walls::outline_filtered_in_phase(self, id, index, &keep, phase)).collect::<Vec<_>>())
             .collect()
     }
@@ -18776,14 +18795,26 @@ impl Model {
         let mut lines = match at {
             RoomArea::Centre => self.bounding_lines_in_phase(level, index, phase),
             RoomArea::Finish => {
+                // The finished faces standing in the phase, layers and all:
+                // a separator is a limit wherever it is drawn, and each end
+                // is run on to the finished face it meets — the face as the
+                // wall's layers in this phase have it, not its centre line
+                // and not the face of another phase. Drawn to a centre line
+                // or stopping short by the snap, it left the two areas one
+                // face here while the plan at the centre lines already
+                // showed two rooms.
                 let mut lines = self.face_lines_in_phase(level, index, true, phase);
-                lines.extend(self.separators(level));
+                for o in self.bounding_columns_in_phase(level, phase) {
+                    lines.extend(geom::ring_edges(&o));
+                }
+                let separators = extend_separators(&self.separators(level), &lines);
+                lines.extend(separators);
                 lines
             }
             RoomArea::Wall => self.each_wall_room_lines_in_phase(level, index, phase),
         };
-        if at != RoomArea::Wall {
-            for o in self.bounding_columns(level) {
+        if at != RoomArea::Wall && at != RoomArea::Finish {
+            for o in self.bounding_columns_in_phase(level, phase) {
                 lines.extend(geom::ring_edges(&o));
             }
         }
@@ -18897,6 +18928,7 @@ impl Model {
         let keep = |w: &Wall| self.bounding(w, level) && w.room_bounding;
         let ids: Vec<Id> = self
             .bounding_walls(&level, true)
+            .filter(|id| self.standing_in_phase(*id, phase))
             .filter(|id| match at {
                 RoomArea::Centre => false,
                 RoomArea::Finish => true,
@@ -18919,7 +18951,7 @@ impl Model {
         let mut chosen: Vec<(P2, P2)> = Vec::new();
         let mut faces: Vec<usize> = Vec::new();
         let mut half = 0.0_f64;
-        for id in self.bounding_walls(&level, true) {
+        for id in self.bounding_walls(&level, true).filter(|id| self.standing_in_phase(*id, phase)) {
             let Some(w) = self.wall(id) else { continue };
             half = half.max(self.wall_thickness_at(w, phase) / 2.0);
             match self.each_wall_area(w) {
@@ -18964,7 +18996,7 @@ impl Model {
             let b = self.run_to_chosen(b, a, &chosen, reach).unwrap_or(b);
             lines.push((a, b));
         }
-        for o in self.bounding_columns(level) {
+        for o in self.bounding_columns_in_phase(level, phase) {
             lines.extend(geom::ring_edges(&o));
         }
         lines
@@ -24029,6 +24061,50 @@ struct WallSegment {
 
 /// Where the line from `from` through `end` reaches the centre line of a wall that `end` lies inside (within half the wall's
 /// thickness of that line), carrying on the way it points; `end` itself when it lies in no wall or is on a centre line already.
+/// Room separators with each end run on to the limit it meets: the first
+/// finished face or separator crossed ahead of the end, just into it, or —
+/// where no segment is crossed, the end drawn beside a limit's corner,
+/// offset by the finish or the snap — the nearest point of a limit ahead
+/// within 300 mm. A separator is a limit wherever it is drawn; drawn to a
+/// wall's centre line, to its finished face, or short of either, the areas
+/// either side of it are two, and an end stopping short left them one.
+pub(crate) fn extend_separators(separators: &[(P2, P2)], limits: &[(P2, P2)]) -> Vec<(P2, P2)> {
+    separators
+        .iter()
+        .map(|&(a, b)| {
+            let extend = |from: P2, end: P2| {
+                let way = (end - from).unit();
+                if !way.is_finite() {
+                    return end;
+                }
+                let reach = 2000.0;
+                let hit = limits
+                    .iter()
+                    .chain(separators.iter())
+                    .filter_map(|&(c, d)| geom::crossing(end, end + way * reach, c, d).map(|t| t * reach))
+                    .filter(|d| *d > TOL)
+                    .min_by(f64::total_cmp);
+                if let Some(d) = hit {
+                    return end + way * (d + 10.0);
+                }
+                limits
+                    .iter()
+                    .chain(separators.iter())
+                    .filter_map(|&(c, d)| {
+                        let axis = d - c;
+                        let t = if axis.dot(axis) > 0.0 { ((end - c).dot(axis) / axis.dot(axis)).clamp(0.0, 1.0) } else { 0.0 };
+                        let near = c + axis * t;
+                        let gap = near - end;
+                        (gap.dot(way) > TOL && gap.length() <= 300.0).then_some((gap.length(), near))
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map_or(end, |(_, near)| near)
+            };
+            (extend(b, a), extend(a, b))
+        })
+        .collect()
+}
+
 fn to_centre(from: P2, end: P2, walls: &[WallSegment]) -> P2 {
     let way = (end - from).unit();
     if !way.is_finite() {
