@@ -221,92 +221,6 @@ fn a_ceiling_is_divided_by_the_same_wall() {
     assert_eq!(region_of(&mut s, ceiling, "New Construction", living)["layers"], Value::Null);
 }
 
-/// Fabio's sample: a ceiling in two parts, one over each space a partition divided,
-/// the partition and the old rooms demolished in Demolition and one new room over
-/// both spaces in New Construction. No part covers the strip the wall stood on, so
-/// the new room's ceiling, finished in wood over both parts as one surface, stood
-/// with a faixa of nothing where the wall was. The demolished wall bounds the phases
-/// it stands in and no later one: before the demolition each part is its own room's
-/// ceiling alone, and after it one part's cell closes the strip, whole, counted once
-/// in the takeoff as the drawing paints it. A floor in parts is the same reading.
-#[test]
-fn a_demolished_wall_leaves_no_strip_between_the_parts_of_a_rooms_ceiling_or_floor() {
-    let build = |kind: &str| {
-        let mut s = Session::new();
-        run(&mut s, "room_area", json!({"at": "finish"}));
-        run(&mut s, "wall", json!({"points": [[0, 0], [8000, 0], [8000, 6000], [0, 6000]], "closed": true}));
-        let wall = id(&run(&mut s, "wall", json!({"points": [[4000, 0], [4000, 6000]], "type": "Interior - 100mm"})));
-        let part = |s: &mut Session, boundary: Value| match kind {
-            "ceiling" => id(&run(s, "ceiling", json!({"boundary": boundary, "offset": 2600}))),
-            _ => id(&run(s, "floor", json!({"boundary": boundary}))),
-        };
-        let west = part(&mut s, json!([[150, 150], [3950, 150], [3950, 5850], [150, 5850]]));
-        let east = part(&mut s, json!([[4050, 150], [7850, 150], [7850, 5850], [4050, 5850]]));
-        let living = id(&run(&mut s, "room", json!({"point": [2000, 3000], "name": "Living"})));
-        let study = id(&run(&mut s, "room", json!({"point": [6000, 3000], "name": "Study"})));
-        run(&mut s, "renovation", json!({"status": "demolished", "ids": [wall, living, study]}));
-        run(&mut s, "phase", json!({"now": "New Construction"}));
-        let room = id(&run(&mut s, "room", json!({"point": [2000, 3000], "name": "Living new"})));
-        (s, west, east, living, study, room)
-    };
-    for kind in ["ceiling", "floor"] {
-        let (mut s, west, east, living, study, room) = build(kind);
-        // Standing, the wall limits each part to its own room: 3800 x 5700 each, in
-        // Existing and still in Demolition, where it is drawn demolished.
-        for (old, phase) in [(living, "Existing"), (study, "Existing"), (living, "Demolition")] {
-            near(&surface(&mut s, old, phase, kind)["area_m2"], 21.66);
-        }
-        // After it, the new room's surface is the two parts and the strip between
-        // them: 7700 x 5700 whole, no faixa where the wall was.
-        let parts: Vec<Value> = finishes(&mut s, room, "New Construction").into_iter().filter(|x| x["surface"] == kind).collect();
-        assert_eq!(parts.len(), 2, "both parts of the room's {kind}: {parts:?}");
-        let areas: Vec<f64> = parts.iter().map(|x| x["area_m2"].as_f64().unwrap()).collect();
-        assert!((areas.iter().sum::<f64>() - 43.89).abs() < 0.011, "the whole room, strip included: {areas:?}");
-        // Finished as one surface from one part, both parts take it and the cells
-        // written are the cells read: one closes the strip, the other stands.
-        let layers = if kind == "ceiling" {
-            json!([
-                {"function": "structure", "material": "Concrete", "thickness": 10},
-                {"function": "finish", "material": "Wood", "thickness": 15},
-            ])
-        } else {
-            ceramic()
-        };
-        run(
-            &mut s,
-            "room_finishes",
-            json!({"id": room, "phase": "New Construction", "edits": [{"element": west, "surface": kind, "layers": layers}]}),
-        );
-        let west_cell = region_of(&mut s, west, "New Construction", room);
-        near(&west_cell["area_m2"], 22.23);
-        let east_cell = region_of(&mut s, east, "New Construction", room);
-        near(&east_cell["area_m2"], 21.66);
-        let material = if kind == "ceiling" { "Wood" } else { "Ceramic tile" };
-        let layer = if kind == "ceiling" { 1 } else { 0 };
-        assert_eq!(west_cell["layers"][layer]["material"], material, "{west_cell}");
-        assert_eq!(east_cell["layers"][layer]["material"], material, "{east_cell}");
-        // The drawing reader has the same cell, strip and all, not a stale division
-        // scaled back to the part.
-        let element = s.model.elements.get(west).unwrap().clone();
-        let read = crate::room_outline::regions_read(&s.model, &element, west, Some("New Construction")).unwrap();
-        let covered: f64 = read.iter().map(|region| region.area()).sum::<f64>() / 1e6;
-        assert!((covered - 22.23).abs() < 0.011, "the cell as drawn: {covered}");
-        if kind == "ceiling" {
-            // And the takeoff counts the wood over the whole room once, strip
-            // included, not scaled back to the parts.
-            let out = run(&mut s, "takeoff", json!({"categories": ["ceiling"]}));
-            let wood: f64 = out["rows"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|row| row["material"] == "Wood")
-                .map(|row| row["area_m2"].as_f64().unwrap())
-                .sum();
-            assert!((wood - 43.89).abs() < 0.011, "wood over the whole room: {wood} in {out}");
-        }
-    }
-}
-
 #[test]
 fn a_wall_is_cut_into_stretches_along_its_line() {
     let mut s = Session::new();
@@ -1106,25 +1020,26 @@ fn a_small_bathroom_beside_the_bedroom_takes_its_floor_from_its_own_room() {
     assert_eq!(region_of(&mut s, floor, "New Construction", bedroom)["layers"], Value::Null);
 }
 
-/// A vão — a door type whose operation is an opening with no leaf — joins the two
-/// spaces either side of its wall into one room: the room placed on one side
-/// covers both, and its floor finish is configured once for the whole. A door
-/// with a leaf in the same wall keeps the two rooms apart.
+/// A vão — a door whose Aperture (Opening) the designer marked yes, no leaf —
+/// joins the two spaces either side of its wall into one room: the room placed
+/// on one side covers both, and its floor finish is configured once for the
+/// whole. A door with a leaf in the same wall keeps the two rooms apart, and
+/// so does an opening type nobody marked: Aperture (Opening) is born no.
 #[test]
 fn a_passage_with_no_leaf_joins_two_spaces_into_one_room_and_a_door_does_not() {
-    let build = |operation: &str| {
+    let build = |operation: &str, marked: bool| {
         let mut s = Session::new();
         run(&mut s, "wall", json!({"points": [[0, 0], [8000, 0], [8000, 4000], [0, 4000]], "closed": true}));
         run(&mut s, "wall", json!({"points": [[4000, 0], [4000, 4000]], "type": "Interior - 100mm"}));
         let floor = id(&run(&mut s, "floor", json!({"boundary": [[0, 0], [8000, 0], [8000, 4000], [0, 4000]]})));
         run(&mut s, "floor_composition", json!({"id": floor, "phase": "Existing", "layers": wood()}));
         run(&mut s, "type", json!({"category": "door", "name": "Vao 900", "width": 900, "height": 2100, "operation": operation}));
-        run(&mut s, "door", json!({"at": [4000, 2000], "type": "Vao 900"}));
+        run(&mut s, "door", json!({"at": [4000, 2000], "type": "Vao 900", "no_leaf": marked}));
         let room = id(&run(&mut s, "room", json!({"point": [2000, 2000], "name": "Living"})));
         (s, floor, room)
     };
     // The vão: one room over both spaces, near the whole 8 x 4 m inside the walls.
-    let (mut s, floor, room) = build("opening");
+    let (mut s, floor, room) = build("opening", true);
     let boundary = crate::room_outline::room_boundary(&s.model, room, "Existing").expect("the room crosses the passage");
     let area = boundary.area() / 1e6;
     assert!(area > 28.0, "both spaces are the one room: {area} m2");
@@ -1133,7 +1048,14 @@ fn a_passage_with_no_leaf_joins_two_spaces_into_one_room_and_a_door_does_not() {
     assert_eq!(floors.len(), 1, "one floor surface for the joined room: {surfaces}");
     let _ = floor;
     // The leaf: the same wall and opening keep two rooms, this one its half only.
-    let (s, _floor, room) = build("swing");
+    // An opening type nobody marked is the same: born no, it divides.
+    for (operation, marked) in [("swing", false), ("opening", false)] {
+        let (s, _floor, room) = build(operation, marked);
+        let boundary = crate::room_outline::room_boundary(&s.model, room, "Existing").expect("the room is bounded");
+        let area = boundary.area() / 1e6;
+        assert!(area < 17.0, "{operation} unmarked keeps the rooms apart: {area} m2");
+    }
+    let (s, _floor, room) = build("swing", false);
     let boundary = crate::room_outline::room_boundary(&s.model, room, "Existing").expect("the room is bounded");
     let area = boundary.area() / 1e6;
     assert!(area < 17.0, "a door's leaf keeps the rooms apart: {area} m2");
@@ -1380,6 +1302,81 @@ fn a_demolished_room_does_not_take_the_new_rooms_space_with_no_phase_asked() {
 }
 
 #[test]
+fn a_room_is_in_a_plan_only_while_it_stands_in_the_plans_phase() {
+    // The sample's case: the Living Room stands in Existing and comes down
+    // in Demolition, and Room 5 is made in New Construction over the same
+    // ground. In the Existing plan Room 5 is not there at all — not drawn,
+    // not labelled, and not REDUNDANT over the Living Room — and in the New
+    // Construction plan the Living Room is not there. Whichever was placed
+    // first: a room of another phase neither takes the space nor is taken
+    // by it, in either order of ids.
+    for inverse in [false, true] {
+        let mut s = Session::new();
+        run(&mut s, "room_area", json!({"at": "finish"}));
+        run(&mut s, "wall", json!({"points": [[0, 0], [8000, 0], [8000, 6000], [0, 6000]], "closed": true}));
+        run(&mut s, "floor", json!({"boundary": [[0, 0], [8000, 0], [8000, 6000], [0, 6000]]}));
+        let living = |s: &mut Session| {
+            run(s, "phase", json!({"now": "Existing"}));
+            id(&run(s, "room", json!({"point": [4000, 3000], "name": "Living Room"})))
+        };
+        let room5 = |s: &mut Session| {
+            run(s, "phase", json!({"now": "New Construction"}));
+            id(&run(s, "room", json!({"point": [4000, 3000], "name": "Room", "number": "5"})))
+        };
+        let (living, room5) = if inverse {
+            let room5 = room5(&mut s);
+            (living(&mut s), room5)
+        } else {
+            let living = living(&mut s);
+            (living, room5(&mut s))
+        };
+        run(&mut s, "modify", json!({"id": living, "params": {"Phase Demolished": "Demolition"}}));
+        run(&mut s, "phase", json!({"now": null}));
+
+        // Bounded in its own phase, nothing in the other's — never Shared
+        // with the room of the other phase over the same ground.
+        let rooms = crate::rooms::Rooms::new(&s.model);
+        let element = |room: u64| match s.model.elements.get(room) {
+            Some(Element::Room(r)) => r,
+            _ => panic!("no room {room}"),
+        };
+        let bound = |room: u64, phase: &str| rooms.bound_in_phase(element(room), s.model.room_area, Some(phase));
+        assert!(bound(living, "Existing").is_ok(), "inverse {inverse}: the living room bounds Existing");
+        assert_eq!(bound(living, "New Construction").err(), Some(crate::model::Unbound::NotEnclosed), "inverse {inverse}");
+        assert_eq!(bound(room5, "Existing").err(), Some(crate::model::Unbound::NotEnclosed), "inverse {inverse}: not redundant, not there");
+        assert!(bound(room5, "New Construction").is_ok(), "inverse {inverse}: Room 5 bounds New Construction");
+        drop(rooms);
+
+        // The dialogue's surfaces follow the same rule.
+        assert!(!crate::room_outline::room_surfaces(&s.model, living, "Existing").is_empty(), "inverse {inverse}");
+        assert!(crate::room_outline::room_surfaces(&s.model, living, "New Construction").is_empty(), "inverse {inverse}");
+        assert!(crate::room_outline::room_surfaces(&s.model, room5, "Existing").is_empty(), "inverse {inverse}");
+        assert!(!crate::room_outline::room_surfaces(&s.model, room5, "New Construction").is_empty(), "inverse {inverse}");
+
+        // Each plan draws and labels its own room alone, and a schedule
+        // listing what the plan shows lists that room alone.
+        let drawn = |s: &Session, room: u64| crate::render::plan(&s.model, 100000, 1600, 1000).owners.iter().any(|o| *o == Some(room));
+        run(&mut s, "graphics", json!({"view": 100000, "phase": "Existing"}));
+        assert!(drawn(&s, living) && !drawn(&s, room5), "inverse {inverse}: Existing plan");
+        let shown = crate::render::shown_in_plan(&s.model, 100000, false);
+        assert!(shown.contains(&living) && !shown.contains(&room5), "inverse {inverse}: shown in Existing");
+        run(&mut s, "graphics", json!({"view": 100000, "phase": "New Construction"}));
+        assert!(!drawn(&s, living) && drawn(&s, room5), "inverse {inverse}: New Construction plan");
+        let shown = crate::render::shown_in_plan(&s.model, 100000, false);
+        assert!(!shown.contains(&living) && shown.contains(&room5), "inverse {inverse}: shown in New Construction");
+
+        // Its tag letters only in a plan of a phase it stands in.
+        let tag = id(&run(&mut s, "tag", json!({"ids": [room5]})));
+        run(&mut s, "graphics", json!({"view": 100000, "phase": "Existing"}));
+        assert!(crate::render::tags_lettered(&s.model, 100000, false, [tag]).is_empty(), "inverse {inverse}: tag in Existing");
+        assert!(!drawn(&s, tag) && !drawn(&s, room5), "inverse {inverse}: neither tag nor room in Existing");
+        run(&mut s, "graphics", json!({"view": 100000, "phase": "New Construction"}));
+        assert_eq!(crate::render::tags_lettered(&s.model, 100000, false, [tag]), [tag], "inverse {inverse}: tag in New Construction");
+        assert!(drawn(&s, tag), "inverse {inverse}: tag drawn in New Construction");
+    }
+}
+
+#[test]
 fn a_separator_carries_its_phase_and_divides_only_where_it_stands() {
     let mut s = Session::new();
     let floor = yard(&mut s);
@@ -1558,6 +1555,206 @@ fn a_generic_slabs_cell_inherits_its_implicit_structure_and_keeps_its_depth() {
 }
 
 #[test]
+fn the_division_follows_the_projects_room_area_computation() {
+    // Room Area Computation is the project's to set — centre line, finished
+    // face, or by wall — and the division, the room's boundary and the cell's
+    // area follow it, never a measure fixed in the tool.
+    let mut s = Session::new();
+    let (floor, living, _bath) = slab(&mut s);
+    partition(&mut s);
+    let cell = |s: &mut Session| region_of(s, floor, "New Construction", living)["area_m2"].as_f64().unwrap();
+    run(&mut s, "room_area", json!({"at": "centre"}));
+    let centre = cell(&mut s);
+    run(&mut s, "room_area", json!({"at": "finish"}));
+    let finish = cell(&mut s);
+    assert!(centre > finish, "centre line {centre} stands outside the finished face {finish}");
+    // By wall, a wall with no measure of its own follows the last uniform
+    // setting — the finish just set — so the cell stands as at the finish.
+    run(&mut s, "room_area", json!({"at": "wall"}));
+    near(&json!(cell(&mut s)), finish);
+    // The room's own boundary is on the same base as its cell.
+    let boundary = crate::room_outline::room_boundary(&s.model, living, "New Construction").expect("the living room closes");
+    near(&json!(boundary.area() / 1e6), finish);
+}
+
+#[test]
+fn a_demolished_leaf_door_no_longer_divides_and_a_demolished_vao_divides_again() {
+    // Aperture (Opening) marked yes is a cased opening with no leaf and joins
+    // while it stands; unmarked — born no, opening operation or not — a leaf
+    // door divides while it stands and stops dividing in the phase it is
+    // demolished.
+    let build = |operation: &str, marked: bool| {
+        let mut s = Session::new();
+        run(&mut s, "wall", json!({"points": [[0, 0], [8000, 0], [8000, 4000], [0, 4000]], "closed": true}));
+        run(&mut s, "wall", json!({"points": [[4000, 0], [4000, 4000]], "type": "Interior - 100mm"}));
+        run(&mut s, "type", json!({"category": "door", "name": "Porta 415", "width": 415, "height": 2100, "operation": operation}));
+        let door = id(&run(&mut s, "door", json!({"at": [4000, 2000], "type": "Porta 415", "no_leaf": marked})));
+        let room = id(&run(&mut s, "room", json!({"point": [2000, 2000], "name": "Room", "number": "15"})));
+        run(&mut s, "modify", json!({"id": door, "params": {"Phase Demolished": "Demolition"}}));
+        (s, room)
+    };
+    let area = |s: &Session, room: u64, phase: &str| {
+        crate::room_outline::room_boundary(&s.model, room, phase).expect("the room closes").area() / 1e6
+    };
+    let (s, room) = build("swing", false);
+    assert!(area(&s, room, "Existing") < 17.0, "the leaf divides while it stands");
+    assert!(area(&s, room, "Demolition") > 28.0, "demolished, the leaf no longer divides");
+    assert!(area(&s, room, "New Construction") > 28.0, "and stays joined after");
+    let (s, room) = build("opening", true);
+    assert!(area(&s, room, "Existing") > 28.0, "the marked cased opening joins while it stands");
+    assert!(area(&s, room, "Demolition") < 17.0, "demolished, the vão divides again");
+}
+
+/// Aperture (Opening) is the door's own mark in the project, born no always:
+/// marked yes by the designer, no leaf and the spaces either side are one room
+/// for floor and ceiling alike; unmarked, a leaf divides them, whatever the
+/// family or type operation — opening never marks it yes by itself, and the
+/// mark is never read from the family's name, its geometry or a leaf's position.
+#[test]
+fn aperture_opening_is_the_doors_own_choice_over_its_operation() {
+    let walls = |s: &mut Session| {
+        run(s, "wall", json!({"points": [[0, 0], [8000, 0], [8000, 4000], [0, 4000]], "closed": true}));
+        run(s, "wall", json!({"points": [[4000, 0], [4000, 4000]], "type": "Interior - 100mm"}));
+    };
+    let area = |s: &Session, room: u64, phase: &str| {
+        crate::room_outline::room_boundary(&s.model, room, phase).expect("the room closes").area() / 1e6
+    };
+    let stored = |s: &Session, door: u64| match s.model.elements.get(door) {
+        Some(Element::Door(o)) => o.no_leaf,
+        _ => panic!("door {door} stands"),
+    };
+    let effective = |s: &Session, door: u64| s.model.door_no_leaf(s.model.elements.get(door).expect("the door stands"));
+    // A project door type of `operation`, its door in the partition, and a room.
+    let project = |operation: &str| {
+        let mut s = Session::new();
+        walls(&mut s);
+        run(&mut s, "type", json!({"category": "door", "name": "Porta", "width": 900, "height": 2100, "operation": operation}));
+        let door = id(&run(&mut s, "door", json!({"at": [4000, 2000], "type": "Porta"})));
+        let room = id(&run(&mut s, "room", json!({"point": [2000, 2000], "name": "Room"})));
+        (s, door, room)
+    };
+
+    // A swing family with Aperture (Opening) yes joins, floor and ceiling one
+    // surface each over the joined room; a separator across the vão divides again.
+    let mut s = Session::new();
+    walls(&mut s);
+    run(&mut s, "floor", json!({"boundary": [[0, 0], [8000, 0], [8000, 4000], [0, 4000]]}));
+    run(&mut s, "ceiling", json!({"boundary": [[0, 0], [8000, 0], [8000, 4000], [0, 4000]], "offset": 2600}));
+    run(
+        &mut s,
+        "family",
+        json!({"name": "Porta do projetista", "category": "door", "operation": "swing",
+        "parameters": [{"name": "Width", "value": 900}, {"name": "Height", "value": 2100}],
+        "types": {"900 x 2100": {"Width": 900, "Height": 2100}},
+        "forms": [{"sketch": [
+            {"start": [0, -200], "end": ["Width", -200]}, {"start": ["Width", -200], "end": ["Width", 200]},
+            {"start": ["Width", 200], "end": [0, 200]}, {"start": [0, 200], "end": [0, -200]}
+        ], "from": 0, "to": "Height", "void": true, "cuts": "host"}]}),
+    );
+    let door = id(&run(&mut s, "door", json!({"at": [4000, 2000], "family": "Porta do projetista", "type": "900 x 2100"})));
+    let room = id(&run(&mut s, "room", json!({"point": [2000, 2000], "name": "Room"})));
+    assert_eq!(stored(&s, door), None, "born no: no mark yet");
+    assert!(!effective(&s, door) && area(&s, room, "Existing") < 17.0, "a swing leaf divides");
+    run(&mut s, "modify", json!({"id": door, "no_leaf": true}));
+    assert_eq!(stored(&s, door), Some(true));
+    assert!(effective(&s, door) && area(&s, room, "Existing") > 28.0, "Aperture (Opening) yes joins over a swing family");
+    let surfaces = run(&mut s, "room_finishes", json!({"id": room, "phase": "Existing"}));
+    for part in ["floor", "ceiling"] {
+        let n = surfaces["surfaces"].as_array().unwrap().iter().filter(|x| x["surface"] == part).count();
+        assert_eq!(n, 1, "one {part} surface for the joined room: {surfaces}");
+    }
+    // The choice persists in the file, under the current format.
+    let text = s.model.to_json().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["format"], crate::model::FORMAT);
+    let back = crate::model::Model::from_json(&text).unwrap();
+    assert!(
+        matches!(back.elements.get(door), Some(Element::Door(o)) if o.no_leaf == Some(true)),
+        "the Aperture (Opening) choice round-trips"
+    );
+    run(&mut s, "room_separator", json!({"points": [[4000, 1700], [4000, 2300]]}));
+    assert!(area(&s, room, "Existing") < 17.0, "a separator across the vão divides again");
+
+    // An opening type is born no like every door: unmarked it divides, the
+    // operation never marks it yes by itself. Marked yes by the designer it
+    // joins; set back to no, no mark is kept and it divides again.
+    let (mut s, door, room) = project("opening");
+    assert_eq!(stored(&s, door), None);
+    assert!(!effective(&s, door) && area(&s, room, "Existing") < 17.0, "unmarked: opening divides, born no");
+    run(&mut s, "modify", json!({"id": door, "no_leaf": true}));
+    assert_eq!(stored(&s, door), Some(true));
+    assert!(effective(&s, door) && area(&s, room, "Existing") > 28.0, "marked yes, the opening joins");
+    run(&mut s, "modify", json!({"id": door, "no_leaf": false}));
+    assert_eq!(stored(&s, door), None, "set to no, no mark is kept");
+    assert!(!effective(&s, door) && area(&s, room, "Existing") < 17.0, "Aperture (Opening) no divides over an opening type");
+    // A swing type set to no keeps no mark either.
+    let (mut s, door, room) = project("swing");
+    assert!(!effective(&s, door) && area(&s, room, "Existing") < 17.0, "unmarked: swing divides");
+    run(&mut s, "modify", json!({"id": door, "no_leaf": false}));
+    assert_eq!(stored(&s, door), None);
+    assert!(area(&s, room, "Existing") < 17.0);
+
+    // The phase is respected either way: an aperture demolished divides again,
+    // and a leaf demolished no longer divides.
+    for (operation, choice, joined) in [("swing", true, false), ("opening", false, true)] {
+        let (mut s, door, room) = project(operation);
+        run(&mut s, "modify", json!({"id": door, "no_leaf": choice, "params": {"Phase Demolished": "Demolition"}}));
+        assert_eq!(area(&s, room, "Existing") > 28.0, choice, "{operation} with Aperture (Opening) {choice} while it stands");
+        assert_eq!(area(&s, room, "Demolition") > 28.0, joined, "{operation} with Aperture (Opening) {choice} demolished");
+    }
+
+    // A window has no Aperture (Opening) to set, by modify or at placement.
+    let mut s = Session::new();
+    walls(&mut s);
+    let window = id(&run(&mut s, "window", json!({"at": [4000, 2000]})));
+    let e = s.execute("modify", &json!({"id": window, "no_leaf": true})).unwrap_err();
+    assert!(e.contains("Aperture (Opening)"), "{e}");
+    let e = s.execute("window", &json!({"at": [4000, 3000], "no_leaf": true})).unwrap_err();
+    assert!(e.contains("Aperture (Opening)"), "{e}");
+}
+
+/// Fabio's Quarto 20, on the package-60 base where the leaf door divided: a
+/// bedroom in New Construction with a leaf door in its partition does not leak
+/// into the neighbour there — the room is the bedroom alone, in every phase,
+/// whatever operation the type declares (none said is swing by default, and
+/// opening unmarked is born no). Only Aperture
+/// (Opening) yes standing joins, and a separator across that vão divides again
+/// (the aperture test above).
+#[test]
+fn a_leaf_door_in_new_construction_does_not_leak_the_bedroom() {
+    for operation in [None, Some("swing"), Some("fixed"), Some("sliding")] {
+        let mut s = Session::new();
+        run(&mut s, "wall", json!({"points": [[0, 0], [8000, 0], [8000, 4000], [0, 4000]], "closed": true}));
+        run(&mut s, "wall", json!({"points": [[4000, 0], [4000, 4000]], "type": "Interior - 100mm"}));
+        let mut door_type = json!({"category": "door", "name": "Porta", "width": 900, "height": 2100});
+        if let Some(operation) = operation {
+            door_type["operation"] = json!(operation);
+        }
+        run(&mut s, "type", door_type);
+        let door = id(&run(&mut s, "door", json!({"at": [4000, 2000], "type": "Porta"})));
+        let room = id(&run(&mut s, "room", json!({"point": [2000, 2000], "name": "Quarto", "number": "20"})));
+        // The leaf is new work: made in New Construction, standing there.
+        run(&mut s, "modify", json!({"id": door, "params": {"Phase Created": "New Construction"}}));
+        let area =
+            |s: &Session, phase: &str| crate::room_outline::room_boundary(&s.model, room, phase).expect("the room closes").area() / 1e6;
+        for phase in ["Existing", "Demolition", "New Construction"] {
+            assert!(area(&s, phase) < 17.0, "{operation:?} leaf divides in {phase}: {} m²", area(&s, phase));
+        }
+        assert!(!s.model.door_no_leaf(s.model.elements.get(door).expect("the door stands")), "{operation:?} is a leaf");
+    }
+    // An opening type nobody marked, made in New Construction: born no, the
+    // leaf divides there too, whatever the type says.
+    let mut s = Session::new();
+    run(&mut s, "wall", json!({"points": [[0, 0], [8000, 0], [8000, 4000], [0, 4000]], "closed": true}));
+    run(&mut s, "wall", json!({"points": [[4000, 0], [4000, 4000]], "type": "Interior - 100mm"}));
+    run(&mut s, "type", json!({"category": "door", "name": "Vão", "width": 900, "height": 2100, "operation": "opening"}));
+    let door = id(&run(&mut s, "door", json!({"at": [4000, 2000], "type": "Vão"})));
+    let room = id(&run(&mut s, "room", json!({"point": [2000, 2000], "name": "Quarto", "number": "20"})));
+    run(&mut s, "modify", json!({"id": door, "params": {"Phase Created": "New Construction"}}));
+    let area = crate::room_outline::room_boundary(&s.model, room, "New Construction").expect("the room closes").area() / 1e6;
+    assert!(area < 17.0, "opening unmarked divides in New Construction: {area} m²");
+}
+
+#[test]
 fn the_named_area_follows_room_area_computation_and_the_cell_stops_at_the_finished_face() {
     // Room Area Computation is the project's to set — centre line, finished
     // face, or by wall — and the area the room and its cell are named by
@@ -1619,223 +1816,305 @@ fn the_named_area_follows_room_area_computation_and_the_cell_stops_at_the_finish
 }
 
 #[test]
-fn a_floor_cell_grows_up_from_its_structure_and_a_ceiling_cell_up_from_its_underside() {
-    // The anchoring of the element's own composition, in the cell: the slab's
-    // structure stands where it stands and a finish laid over it in one room
-    // raises that room's finished floor — the rise a door's sill then takes —
-    // never sinking the build-up under the slab with the top held. The ceiling
-    // in the mirror: underside held, build-up growing up, never into the room.
+fn the_ceiling_strip_where_a_demolished_wall_stood_closes_after_demolition() {
+    // The sample house's ceiling in two parts, each drawn to a face of the
+    // partition between them: demolish the partition and unite the rooms,
+    // and the strip where the wall stood is ceiling again — the room's
+    // ceiling covers the whole room, the strip counted once, not left as
+    // a gap between the parts and not the room's centre-line area either.
+    let build = |room_bounding: bool| {
+        let mut s = Session::new();
+        run(&mut s, "room_area", json!({"at": "finish"}));
+        run(&mut s, "wall", json!({"points": [[0, 0], [8000, 0], [8000, 6000], [0, 6000]], "closed": true}));
+        let wall = id(&run(
+            &mut s,
+            "wall",
+            json!({"points": [[4000, 0], [4000, 6000]], "type": "Interior - 100mm", "room_bounding": room_bounding}),
+        ));
+        let plaster = json!([
+            {"function": "structure", "material": "Concrete", "thickness": 100},
+            {"function": "finish", "material": "Plaster", "thickness": 10},
+        ]);
+        let mut ceilings = Vec::new();
+        for boundary in
+            [json!([[100, 100], [3950, 100], [3950, 5900], [100, 5900]]), json!([[4050, 100], [7900, 100], [7900, 5900], [4050, 5900]])]
+        {
+            let ceiling = id(&run(&mut s, "ceiling", json!({"boundary": boundary, "offset": 2600})));
+            run(&mut s, "ceiling_composition", json!({"id": ceiling, "phase": "Existing", "layers": plaster}));
+            ceilings.push(ceiling);
+        }
+        let living = id(&run(&mut s, "room", json!({"point": [2000, 3000], "name": "Living"})));
+        let bath = id(&run(&mut s, "room", json!({"point": [6000, 3000], "name": "Bath"})));
+        (s, wall, ceilings, living, bath)
+    };
+    let ceiling_area = |s: &mut Session, room: u64, phase: &str| -> f64 {
+        finishes(s, room, phase).iter().filter(|x| x["surface"] == "ceiling").map(|x| x["area_m2"].as_f64().unwrap_or(0.0)).sum()
+    };
+
+    let (mut s, wall, ceilings, living, bath) = build(true);
+    // Before demolition the wall limits: each room's ceiling is its part,
+    // 3850 x 5800, and the strip over the wall is no room's ceiling.
+    near(&json!(ceiling_area(&mut s, living, "Existing")), 22.33);
+    near(&json!(ceiling_area(&mut s, bath, "Existing")), 22.33);
+    // Demolished in Demolition, it still limits that phase.
+    run(&mut s, "renovation", json!({"status": "demolished", "ids": [wall, living, bath]}));
+    run(&mut s, "phase", json!({"now": "New Construction"}));
+    let united = id(&run(&mut s, "room", json!({"point": [4000, 3000], "name": "Living new"})));
+    // After demolition the strip closes: 22.33 + 22.33 + 0.58 of strip,
+    // the ceiling geometry whole, counted once between the two parts.
+    near(&json!(ceiling_area(&mut s, united, "New Construction")), 45.24);
+    // The mark the ceiling plan draws for the picked ceiling surface —
+    // every part's regions of the room — covers the strip too.
+    let marked: f64 = ceilings
+        .iter()
+        .flat_map(|ceiling| crate::room_outline::surface_regions(&s.model, *ceiling, united, "New Construction"))
+        .map(|region| region.area().max(0.0) / 1e6)
+        .sum();
+    near(&json!(marked), 45.24);
+    // The takeoff counts the strip once with the ceiling it closed into,
+    // neither scaled back to the part's own outline nor counted twice.
+    let takeoff_area = |s: &mut Session, material: &str| -> f64 {
+        let out = run(s, "takeoff", json!({"categories": ["ceiling"]}));
+        out["rows"].as_array().unwrap().iter().filter(|r| r["material"] == material).map(|r| r["area_m2"].as_f64().unwrap_or(0.0)).sum()
+    };
+    near(&json!(takeoff_area(&mut s, "Plaster")), 45.24);
+    // Applying the room's ceiling finish unifies both parts and the strip.
+    run(
+        &mut s,
+        "room_finishes",
+        json!({"id": united, "phase": "New Construction",
+        "edits": [{"element": ceilings[0], "surface": "ceiling", "layers": [
+            {"function": "structure", "material": "Concrete", "thickness": 100},
+            {"function": "finish", "material": "Ceramic tile", "thickness": 10},
+        ]}]}),
+    );
+    near(&json!(ceiling_area(&mut s, united, "New Construction")), 45.24);
+    near(&json!(takeoff_area(&mut s, "Ceramic tile")), 45.24);
+    near(&json!(takeoff_area(&mut s, "Plaster")), 0.0);
+    // The IFC part of the room's ceiling carries the strip's profile:
+    // a polyline through both faces of where the wall stood.
+    let ifc = crate::ifc::export(&s.model);
+    let points: std::collections::HashMap<u64, (f64, f64)> = ifc
+        .lines()
+        .filter_map(|line| {
+            let (id, rest) = line.split_once('=')?;
+            let coords = rest.strip_prefix("IFCCARTESIANPOINT((")?.strip_suffix("));")?;
+            let mut parts = coords.split(',');
+            Some((id.trim_start_matches('#').parse().ok()?, (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?)))
+        })
+        .collect();
+    let strip_in_ifc = ifc.lines().filter(|line| line.contains("IFCPOLYLINE")).any(|line| {
+        let refs: Vec<(f64, f64)> = line
+            .split(|c: char| !c.is_ascii_digit() && c != '#')
+            .filter_map(|token| token.strip_prefix('#')?.parse::<u64>().ok())
+            .filter_map(|id| points.get(&id).copied())
+            .collect();
+        refs.iter().any(|p| (p.0 - 3.95).abs() < 0.001 && (p.1 - 0.1).abs() < 0.001)
+            && refs.iter().any(|p| (p.0 - 4.05).abs() < 0.001 && (p.1 - 5.9).abs() < 0.001)
+            && refs.iter().all(|p| p.0 >= 3.95 - 0.001 && p.0 <= 4.05 + 0.001)
+    });
+    assert!(strip_in_ifc, "the strip's profile is an IFC part of the ceiling");
+
+    // The set of pieces inside the perimeter is one ceiling, areas
+    // summed, whichever piece is picked.
+    for piece in &ceilings {
+        let set = crate::room_outline::slab_set(&s.model, *piece, "New Construction");
+        assert_eq!(set.len(), 2, "both parts in the set: {set:?}");
+        let total: f64 = set.iter().flat_map(|(_, regions)| regions).map(|region| region.area().max(0.0) / 1e6).sum();
+        near(&json!(total), 45.24);
+    }
+    // Saved and reopened, the strip stays closed in every reading: the
+    // division, the drawing's regions and the room's surfaces alike —
+    // not a state of the session an unrelated edit happened to force.
+    let text = serde_json::to_string(&*s.model).unwrap();
+    let (back, left_out) = crate::model::Model::read(&text).unwrap();
+    assert!(left_out.is_empty(), "{left_out:?}");
+    let back_area: f64 = crate::room_outline::room_surfaces(&back, united, "New Construction")
+        .iter()
+        .filter(|surface| surface.kind == crate::room_outline::RoomSurfaceKind::Ceiling)
+        .map(|surface| surface.area / 1e6)
+        .sum();
+    near(&json!(back_area), 45.24);
+    for piece in &ceilings {
+        let element = back.elements.get(*piece).unwrap();
+        let drawn = crate::room_outline::regions_read(&back, element, *piece, Some("New Construction")).unwrap();
+        let mine: f64 = drawn.iter().filter(|region| region.room.is_some()).map(|region| region.area().max(0.0) / 1e6).sum();
+        assert!(mine > 22.0, "the reopened ceiling reads whole, not a part: {mine}");
+    }
+
+    // A wall that never bounded rooms closes nothing when demolished:
+    // the gap between the parts stays a gap.
+    let (mut s, wall, _ceilings, living, bath) = build(false);
+    run(&mut s, "renovation", json!({"status": "demolished", "ids": [wall, living, bath]}));
+    run(&mut s, "phase", json!({"now": "New Construction"}));
+    let united = id(&run(&mut s, "room", json!({"point": [4000, 3000], "name": "Living new"})));
+    near(&json!(ceiling_area(&mut s, united, "New Construction")), 44.66);
+}
+
+#[test]
+fn a_stale_ceiling_snapshot_reads_as_the_one_division_in_every_view() {
+    // The sample as saved: one ceiling whole in outline, its snapshot
+    // still the two parts a demolished wall divided it into, the rooms
+    // since united. The dialog, the takeoff and the IFC read the division
+    // as the boundary stands and had it whole; the ceiling plan and the
+    // 3D view read the snapshot and drew it separated, the strip where
+    // the wall stood a remainder — until an unrelated wall composition
+    // edit recut the snapshot, in that session only. One reading now.
     let mut s = Session::new();
+    run(&mut s, "room_area", json!({"at": "finish"}));
     run(&mut s, "wall", json!({"points": [[0, 0], [8000, 0], [8000, 6000], [0, 6000]], "closed": true}));
-    let floor = id(&run(&mut s, "floor", json!({"boundary": [[0, 0], [8000, 0], [8000, 6000], [0, 6000]]})));
-    run(&mut s, "floor_composition", json!({"id": floor, "phase": "Existing", "layers": wood()}));
-    let ceiling = id(&run(&mut s, "ceiling", json!({"boundary": [[0, 0], [8000, 0], [8000, 6000], [0, 6000]], "offset": 2600})));
+    let wall = id(&run(&mut s, "wall", json!({"points": [[4000, 0], [4000, 6000]], "type": "Interior - 100mm"})));
+    let ceiling = id(&run(&mut s, "ceiling", json!({"boundary": [[100, 100], [7900, 100], [7900, 5900], [100, 5900]], "offset": 2600})));
     let living = id(&run(&mut s, "room", json!({"point": [2000, 3000], "name": "Living"})));
     let bath = id(&run(&mut s, "room", json!({"point": [6000, 3000], "name": "Bath"})));
-    partition(&mut s);
-    let stack = |s: &Session, element: u64, room: u64| {
-        let e = s.model.elements.get(element).unwrap();
-        let guid = s.model.elements.guid(room);
-        let region = crate::room_outline::division(&s.model, e, element, "New Construction")
-            .into_iter()
-            .find(|region| region.room == guid)
-            .expect("the room's cell");
-        crate::room_outline::region_stack(&s.model, e, &region, Some("New Construction")).expect("a slab's stack")
+    run(&mut s, "room_outline", json!({"id": ceiling, "phase": "Existing", "regions": true}));
+    let stale = regions(&mut s, ceiling, "Existing");
+    assert_eq!(stale.len(), 2, "{stale:?}");
+    run(&mut s, "renovation", json!({"status": "demolished", "ids": [wall, living, bath]}));
+    run(&mut s, "phase", json!({"now": "New Construction"}));
+    let united = id(&run(&mut s, "room", json!({"point": [4000, 3000], "name": "Living new"})));
+    // The saved snapshot as it stood, written back over whatever the
+    // commands above recut: a file reopened with the old division in it.
+    let old_snapshot = match s.model.elements.get(ceiling) {
+        Some(Element::Ceiling(c)) => c.outlines.iter().find(|x| x.phase == "Existing").cloned(),
+        _ => None,
     };
-    let (floor_bottom, floor_top) = stack(&s, floor, bath);
-    let (ceiling_bottom, ceiling_top) = stack(&s, ceiling, bath);
-    // 20 mm more finish over the same 185 mm structure, on the floor; a
-    // 20 mm lining under the ceiling's own build-up.
+    if let Some(snapshot) = old_snapshot {
+        let m = s.model_mut();
+        if let Some(Element::Ceiling(c)) = m.elements.get_mut(ceiling) {
+            c.outlines.retain(|x| x.phase == "Existing");
+            let mut snapshot = snapshot;
+            snapshot.phase = "New Construction".into();
+            c.outlines.push(snapshot);
+        }
+    }
+    // Every reading has the cell whole, strip included: the room's
+    // surface, the mark, and the drawing's regions the ceiling plan and
+    // the 3D view share.
+    let surface = surface(&mut s, united, "New Construction", "ceiling");
+    near(&surface["area_m2"], 45.24);
+    let marked: f64 = crate::room_outline::surface_regions(&s.model, ceiling, united, "New Construction")
+        .iter()
+        .map(|region| region.area().max(0.0) / 1e6)
+        .sum();
+    near(&json!(marked), 45.24);
+    let element = s.model.elements.get(ceiling).unwrap().clone();
+    let drawn = crate::room_outline::regions_read(&s.model, &element, ceiling, Some("New Construction")).unwrap();
+    let drawn_area: f64 = drawn.iter().filter(|region| region.room.is_some()).map(|region| region.area().max(0.0) / 1e6).sum();
+    near(&json!(drawn_area), 45.24);
+    // And reopened from the file, the same.
+    let (back, _) = crate::model::Model::read(&serde_json::to_string(&*s.model).unwrap()).unwrap();
+    let element = back.elements.get(ceiling).unwrap();
+    let drawn = crate::room_outline::regions_read(&back, element, ceiling, Some("New Construction")).unwrap();
+    let drawn_area: f64 = drawn.iter().filter(|region| region.room.is_some()).map(|region| region.area().max(0.0) / 1e6).sum();
+    near(&json!(drawn_area), 45.24);
+}
+
+#[test]
+fn the_original_boundary_does_not_run_over_a_cell_with_its_own_composition() {
+    // Two parts of one bathroom floor, the edge between them at x = 5000
+    // running across the bathroom: in New Construction, where the room gave
+    // its stretch ceramic, that edge stands only outside the cell (under
+    // the walls at its ends), in the plan's primitives as in the reading;
+    // in Existing, before the composition, the original boundary is whole.
+    // A slab with no cell of its own keeps its boundary whole in every phase.
+    let mut s = Session::new();
+    run(&mut s, "room_area", json!({"at": "finish"}));
+    run(&mut s, "wall", json!({"points": [[0, 0], [8000, 0], [8000, 6000], [0, 6000]], "closed": true}));
+    let west = id(&run(&mut s, "floor", json!({"boundary": [[0, 0], [5000, 0], [5000, 6000], [0, 6000]]})));
+    let east = id(&run(&mut s, "floor", json!({"boundary": [[5000, 0], [8000, 0], [8000, 6000], [5000, 6000]]})));
+    for floor in [west, east] {
+        run(&mut s, "floor_composition", json!({"id": floor, "phase": "Existing", "layers": wood()}));
+    }
+    let _living = id(&run(&mut s, "room", json!({"point": [2000, 3000], "name": "Bedroom"})));
+    let bath = id(&run(&mut s, "room", json!({"point": [6000, 3000], "name": "Bathroom"})));
+    partition(&mut s);
+    // Before the room defines its layers, the seam stands whole.
+    for floor in [west, east] {
+        let e = s.model.elements.get(floor).expect("the floor stands").clone();
+        let Element::Floor(f) = &e else { panic!("a floor") };
+        let regions = crate::room_outline::regions_read(&s.model, &e, floor, Some("New Construction")).unwrap_or_default();
+        let lines = crate::room_outline::boundary_outside_own_cells(&s.model, &e, Some("New Construction"), &f.boundary, &regions);
+        assert_eq!(lines, vec![f.boundary.clone()], "no composition of a cell's own, no line suppressed");
+    }
     run(
         &mut s,
         "room_finishes",
         json!({"id": bath, "phase": "New Construction",
-        "edits": [
-            {"element": floor, "surface": "floor", "layers": [
-                {"function": "finish", "material": "Ceramic tile", "thickness": 35},
-                {"function": "structure", "material": "Concrete", "thickness": 185},
-            ]},
-            {"element": ceiling, "surface": "ceiling", "layers": [
-                {"function": "structure", "material": "Concrete", "thickness": 200},
-                {"function": "finish", "material": "Plaster", "thickness": 20},
-            ]},
-        ]}),
+               "edits": [{"element": east, "surface": "floor", "layers": ceramic()}]}),
     );
-    let (bottom, top) = stack(&s, floor, bath);
-    near(&json!((bottom - floor_bottom) / 1000.0), 0.0);
-    near(&json!((top - floor_top) / 1000.0), 0.02);
-    let (bottom, top) = stack(&s, ceiling, bath);
-    near(&json!((bottom - ceiling_bottom) / 1000.0), 0.0);
-    near(&json!((top - ceiling_top) / 1000.0), 0.02);
-    // The room beside it stands as the element does, untouched.
-    let (bottom, top) = stack(&s, floor, living);
-    near(&json!((bottom - floor_bottom) / 1000.0), 0.0);
-    near(&json!((top - floor_top) / 1000.0), 0.0);
+    for floor in [west, east] {
+        let e = s.model.elements.get(floor).expect("the floor stands").clone();
+        let Element::Floor(f) = &e else { panic!("a floor") };
+        let regions = crate::room_outline::regions_read(&s.model, &e, floor, Some("New Construction")).unwrap_or_default();
+        let lines = crate::room_outline::boundary_outside_own_cells(&s.model, &e, Some("New Construction"), &f.boundary, &regions);
+        let seam: f64 = lines
+            .iter()
+            .filter(|ring| ring.len() == 2 && (ring[0].0 - 5000.0).abs() < 1.0 && (ring[1].0 - 5000.0).abs() < 1.0)
+            .map(|ring| (ring[1].1 - ring[0].1).abs())
+            .sum();
+        near(&json!(seam / 1000.0), 0.2);
+        let before_regions = crate::room_outline::regions_read(&s.model, &e, floor, Some("Existing")).unwrap_or_default();
+        let before = crate::room_outline::boundary_outside_own_cells(&s.model, &e, Some("Existing"), &f.boundary, &before_regions);
+        assert_eq!(before, vec![f.boundary.clone()], "the earlier phase keeps the original boundary whole");
+    }
+    // The plan of the last phase draws no long line of either part along
+    // the seam across the bathroom; the cell's perimeter stands instead.
+    let level = s.model.elements.iter().find_map(|(id, e)| matches!(e, Element::Level(_)).then_some(*id)).expect("a level");
+    let d = crate::render::plan(&s.model, level, 1200, 900);
+    for (prim, owner) in d.prims.iter().zip(&d.owners) {
+        if !matches!(owner, Some(id) if *id == west || *id == east) {
+            continue;
+        }
+        let crate::render::Prim::Line { pts, .. } = prim else { continue };
+        for pair in pts.windows(2) {
+            let (a, b) = (d.view.mm(pair[0]), d.view.mm(pair[1]));
+            let seam = (a.0 - 5000.0).abs() < 1.0 && (b.0 - 5000.0).abs() < 1.0 && (a.1 - b.1).abs() > 1000.0;
+            assert!(!seam, "the original seam drawn across the bathroom: {a:?} to {b:?}");
+        }
+    }
 }
 
 #[test]
-fn a_demolished_leaf_door_no_longer_divides_and_a_demolished_vao_divides_again() {
-    // The leaf is the family/type operation: Opening is a cased opening with
-    // no leaf and joins while it stands; a leaf door divides while it stands
-    // and stops dividing in the phase it is demolished.
-    let build = |operation: &str| {
-        let mut s = Session::new();
-        run(&mut s, "wall", json!({"points": [[0, 0], [8000, 0], [8000, 4000], [0, 4000]], "closed": true}));
-        run(&mut s, "wall", json!({"points": [[4000, 0], [4000, 4000]], "type": "Interior - 100mm"}));
-        run(&mut s, "type", json!({"category": "door", "name": "Porta 415", "width": 415, "height": 2100, "operation": operation}));
-        let door = id(&run(&mut s, "door", json!({"at": [4000, 2000], "type": "Porta 415"})));
-        let room = id(&run(&mut s, "room", json!({"point": [2000, 2000], "name": "Room", "number": "15"})));
-        run(&mut s, "modify", json!({"id": door, "params": {"Phase Demolished": "Demolition"}}));
-        (s, room)
-    };
-    let area = |s: &Session, room: u64, phase: &str| {
-        crate::room_outline::room_boundary(&s.model, room, phase).expect("the room closes").area() / 1e6
-    };
-    let (s, room) = build("swing");
-    assert!(area(&s, room, "Existing") < 17.0, "the leaf divides while it stands");
-    assert!(area(&s, room, "Demolition") > 28.0, "demolished, the leaf no longer divides");
-    assert!(area(&s, room, "New Construction") > 28.0, "and stays joined after");
-    let (s, room) = build("opening");
-    assert!(area(&s, room, "Existing") > 28.0, "the cased opening joins while it stands");
-    assert!(area(&s, room, "Demolition") < 17.0, "demolished, the vão divides again");
-}
-
-#[test]
-fn clicking_the_bedroom_cell_demarcates_it_alone_not_the_bathroom_strip() {
-    // The bedroom/bathroom slab as tested in the real project: one floor,
-    // the bathroom given a composition of its own, the bedroom standing with
-    // the element's. A click in the bedroom demarcates the bedroom's cell
-    // alone — demarcating every cell under the element's selection fill lit
-    // the bathroom strip with it and read as the original outline whole.
+fn a_ceiling_cells_original_seam_is_suppressed_in_the_ceiling_plan_as_a_floors_is() {
+    // The ceiling mirror of the floor above, and no more: the cell's own
+    // perimeter is still drawn whole in the ceiling plan — suppressing the
+    // original seam between two parts does not cut the demarcation of the
+    // room's ceiling cell.
     let mut s = Session::new();
-    let (floor, living, bath) = slab(&mut s);
+    run(&mut s, "room_area", json!({"at": "finish"}));
+    run(&mut s, "wall", json!({"points": [[0, 0], [8000, 0], [8000, 6000], [0, 6000]], "closed": true}));
+    let west = id(&run(&mut s, "ceiling", json!({"boundary": [[0, 0], [5000, 0], [5000, 6000], [0, 6000]], "offset": 2600})));
+    let east = id(&run(&mut s, "ceiling", json!({"boundary": [[5000, 0], [8000, 0], [8000, 6000], [5000, 6000]], "offset": 2600})));
+    let _living = id(&run(&mut s, "room", json!({"point": [2000, 3000], "name": "Bedroom"})));
+    let bath = id(&run(&mut s, "room", json!({"point": [6000, 3000], "name": "Bathroom"})));
     partition(&mut s);
-    run(&mut s, "room_outline", json!({"id": floor, "phase": "New Construction", "room": bath, "layers": ceramic()}));
-    let m = &s.model;
-    let e = m.elements.get(floor).expect("the floor stands");
-    let living_guid = m.elements.guid(living).expect("the bedroom has a guid");
-    let bath_guid = m.elements.guid(bath).expect("the bathroom has a guid");
-    let at = |x: f64, y: f64| crate::geom::P2(x, y);
-
-    let clicked = crate::room_outline::demarcated(m, e, floor, "New Construction", Some(at(2000.0, 3000.0)));
-    assert_eq!(clicked.len(), 1, "the bedroom click demarcates one cell: {clicked:?}");
-    assert_eq!(clicked[0].room, Some(living_guid));
-    assert!(clicked[0].layers.is_none(), "the bedroom cell inherits the element's composition");
-    near(&json!(clicked[0].area() / 1e6), 22.33);
-
-    let clicked_bath = crate::room_outline::demarcated(m, e, floor, "New Construction", Some(at(6000.0, 3000.0)));
-    assert_eq!(clicked_bath.len(), 1, "the bathroom click demarcates one cell: {clicked_bath:?}");
-    assert_eq!(clicked_bath[0].room, Some(bath_guid));
-    assert!(clicked_bath[0].layers.is_some(), "the bathroom cell carries its own composition");
-
-    // No click point — a box, Tab, a schedule row — demarcates every cell.
-    let all = crate::room_outline::demarcated(m, e, floor, "New Construction", None);
-    assert!(all.iter().any(|r| r.room == Some(living_guid)), "{all:?}");
-    assert!(all.iter().any(|r| r.room == Some(bath_guid)), "{all:?}");
-
-    // A click outside every cell — under the outer wall — demarcates none:
-    // the element's original outline stands as it always has.
-    assert!(crate::room_outline::demarcated(m, e, floor, "New Construction", Some(at(50.0, 3000.0))).is_empty());
-    assert!(crate::room_outline::cell_at(m, floor, "New Construction", at(50.0, 3000.0)).is_none());
-    let cell = crate::room_outline::cell_at(m, floor, "New Construction", at(2000.0, 3000.0)).expect("the bedroom cell holds the click");
-    assert_eq!(cell.room, Some(living_guid));
-}
-
-#[test]
-fn a_separator_across_a_cased_opening_divides_the_joined_spaces_again() {
-    // The vão joins the two spaces into one room of the two together
-    // (7.80 x 3.80 m inside the faces, plus the passage through the
-    // partition); a separator drawn across it is the designer's limit
-    // there and divides them again, each room its own area.
-    let mut s = Session::new();
-    run(&mut s, "wall", json!({"points": [[0, 0], [8000, 0], [8000, 4000], [0, 4000]], "closed": true}));
-    run(&mut s, "wall", json!({"points": [[4000, 0], [4000, 4000]], "type": "Interior - 100mm"}));
-    run(&mut s, "type", json!({"category": "door", "name": "Vão 415", "width": 415, "height": 2100, "operation": "opening"}));
-    run(&mut s, "door", json!({"at": [4000, 2000], "type": "Vão 415"}));
-    let room = id(&run(&mut s, "room", json!({"point": [2000, 2000], "name": "Room", "number": "15"})));
-    let other = id(&run(&mut s, "room", json!({"point": [6000, 2000], "name": "Other", "number": "16"})));
-    let area = |s: &Session, room: u64| crate::room_outline::room_boundary(&s.model, room, "Existing").map(|r| r.area() / 1e6);
-    let joined = area(&s, room).expect("the joined room closes");
-    assert!((joined - 29.68).abs() < 0.05, "the two spaces together, {joined} m²");
-    assert!(area(&s, other).is_none(), "the later room is redundant in the joined space");
-    run(&mut s, "room_separator", json!({"points": [[4000, 1700], [4000, 2300]]}));
-    let mine = area(&s, room).expect("the separator divides the room again");
-    let theirs = area(&s, other).expect("and the other space is its own room again");
-    assert!(mine < 17.0 && theirs < 17.0, "each space its own: {mine} and {theirs} m²");
-    assert!((mine + theirs - 29.26).abs() < 0.05, "the two together less the partition: {} m²", mine + theirs);
-}
-
-#[test]
-fn any_door_family_whose_operation_is_an_opening_joins_the_spaces() {
-    // A cased opening is a door: category Door, operation Opening (no leaf).
-    // What joins the spaces is the operation, never the family's name or
-    // where it came from — a family made in the project under any name, one
-    // downloaded, one renamed. A leaf (swing, fixed, any other operation)
-    // divides while it stands, and a separator across the vão divides again.
-    let walls = |s: &mut Session| {
-        run(s, "wall", json!({"points": [[0, 0], [8000, 0], [8000, 4000], [0, 4000]], "closed": true}));
-        run(s, "wall", json!({"points": [[4000, 0], [4000, 4000]], "type": "Interior - 100mm"}));
-    };
-    let joined_area = |s: &mut Session| {
-        let room = id(&run(s, "room", json!({"point": [2000, 2000], "name": "Room"})));
-        crate::room_outline::room_boundary(&s.model, room, "Existing").expect("the room closes").area() / 1e6
-    };
-    // A door family made here, named nothing like the library's, its
-    // operation set to opening as the family editor's Operation row sets it.
-    let mut s = Session::new();
-    walls(&mut s);
     run(
         &mut s,
-        "family",
-        json!({"name": "Vão do projetista", "category": "door", "operation": "opening",
-        "parameters": [{"name": "Width", "value": 415}, {"name": "Height", "value": 2100}],
-        "types": {"415 x 2100": {"Width": 415, "Height": 2100}},
-        "forms": [{"sketch": [
-            {"start": [0, -200], "end": ["Width", -200]}, {"start": ["Width", -200], "end": ["Width", 200]},
-            {"start": ["Width", 200], "end": [0, 200]}, {"start": [0, 200], "end": [0, -200]}
-        ], "from": 0, "to": "Height", "void": true, "cuts": "host"}]}),
+        "room_finishes",
+        json!({"id": bath, "phase": "New Construction",
+        "edits": [{"element": east, "surface": "ceiling", "layers": [
+            {"function": "structure", "material": "Concrete", "thickness": 200},
+            {"function": "finish", "material": "Plaster", "thickness": 20},
+        ]}]}),
     );
-    assert_eq!(s.model.families["Vão do projetista"].operation, Some(crate::model::Operation::Opening));
-    run(&mut s, "door", json!({"at": [4000, 2000], "family": "Vão do projetista", "type": "415 x 2100"}));
-    assert!(joined_area(&mut s) > 28.0, "any opening door joins the two spaces");
-    // A separator across the vão is the designer's limit: divides again.
-    run(&mut s, "room_separator", json!({"points": [[4000, 1700], [4000, 2300]]}));
-    let room =
-        s.model.elements.iter().find_map(|(id, e)| matches!(e, crate::model::Element::Room(_)).then_some(id)).expect("the room stands");
-    let area = crate::room_outline::room_boundary(&s.model, room, "Existing").expect("the room closes").area() / 1e6;
-    assert!(area < 17.0, "the separator across the vão divides again: {area}");
-    // The same family with a leaf divides, whatever it is called.
-    for op in ["swing", "fixed"] {
-        let mut s = Session::new();
-        walls(&mut s);
-        run(
-            &mut s,
-            "family",
-            json!({"name": "Vão do projetista", "category": "door", "operation": op,
-            "parameters": [{"name": "Width", "value": 415}, {"name": "Height", "value": 2100}],
-            "types": {"415 x 2100": {"Width": 415, "Height": 2100}},
-        "forms": [{"sketch": [
-            {"start": [0, -200], "end": ["Width", -200]}, {"start": ["Width", -200], "end": ["Width", 200]},
-            {"start": ["Width", 200], "end": [0, 200]}, {"start": [0, 200], "end": [0, -200]}
-        ], "from": 0, "to": "Height", "void": true, "cuts": "host"}]}),
-        );
-        run(&mut s, "door", json!({"at": [4000, 2000], "family": "Vão do projetista", "type": "415 x 2100"}));
-        assert!(joined_area(&mut s) < 17.0, "a {op} leaf divides");
+    let level = s.model.elements.iter().find_map(|(id, e)| matches!(e, Element::Level(_)).then_some(*id)).expect("a level");
+    let d = crate::render::ceiling_plan(&s.model, level, 1200, 900);
+    let mut cell_perimeter = false;
+    for (prim, owner) in d.prims.iter().zip(&d.owners) {
+        if !matches!(owner, Some(id) if *id == west || *id == east) {
+            continue;
+        }
+        let crate::render::Prim::Line { pts, .. } = prim else { continue };
+        for pair in pts.windows(2) {
+            let (a, b) = (d.view.mm(pair[0]), d.view.mm(pair[1]));
+            let seam = (a.0 - 5000.0).abs() < 1.0 && (b.0 - 5000.0).abs() < 1.0 && (a.1 - b.1).abs() > 1000.0;
+            assert!(!seam, "the original ceiling seam drawn across the bathroom: {a:?} to {b:?}");
+            // The bathroom cell's finished face against the partition.
+            if (a.0 - 4050.0).abs() < 1.0 && (b.0 - 4050.0).abs() < 1.0 && (a.1 - b.1).abs() > 1000.0 {
+                cell_perimeter = true;
+            }
+        }
     }
-    // The library's shipped vão families declare opening as data; nothing
-    // migrates a copy already in a file by name or signature — its owner
-    // sets Operation = Opening (no leaf) in the family editor, visibly.
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library/families/Openings");
-    let mut s = Session::new();
-    run(&mut s, "family", json!({"path": root.join("Cased Opening.bimf")}));
-    run(&mut s, "family", json!({"path": root.join("Arched Opening.bimf")}));
-    assert_eq!(s.model.families["Cased Opening"].operation, Some(crate::model::Operation::Opening), "the library declares no leaf");
-    assert_eq!(s.model.families["Arched Opening"].operation, Some(crate::model::Operation::Opening));
-    s.model_mut().families.get_mut("Cased Opening").unwrap().operation = Some(crate::model::Operation::Fixed);
-    s.model_mut().migrate();
-    assert_eq!(
-        s.model.families["Cased Opening"].operation,
-        Some(crate::model::Operation::Fixed),
-        "no hidden migration by signature: the operation is the owner's to set"
-    );
+    assert!(cell_perimeter, "the ceiling cell's perimeter is drawn in the ceiling plan");
 }

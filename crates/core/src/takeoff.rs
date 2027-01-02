@@ -112,7 +112,15 @@ impl Mass {
 
     /// The mass of `area_m2` of a layer `thickness` mm thick, kg: by the area for a sheet, else by the volume.
     pub fn of(&self, area_m2: f64, thickness: f64) -> f64 {
-        if self.per_area > 0.0 { area_m2 * self.per_area } else { area_m2 * (thickness / 1000.0) * self.density }
+        self.weigh(Some(area_m2), area_m2 * (thickness / 1000.0))
+    }
+
+    /// The mass of `volume_m3` of it, whose face is `area_m2` where it has one, kg: by the area for a sheet, else by the volume.
+    pub(crate) fn weigh(&self, area_m2: Option<f64>, volume_m3: f64) -> f64 {
+        match area_m2 {
+            Some(area) if self.per_area > 0.0 => area * self.per_area,
+            _ => volume_m3 * self.density,
+        }
     }
 }
 
@@ -576,10 +584,10 @@ pub fn eval(m: &Model, t: &Takeoff) -> Result<Eval, String> {
         // A clad member's finishes, in the last phase: each band its own item by face, measured
         // by the pieces that stand clear of obstacles. A bare member counts nothing here and
         // says nothing: its concrete is the quantities', not a layer takeoff's.
-        if matches!(e, Element::StructuralColumn(_) | Element::Beam(_)) {
+        if matches!(e, Element::Column(_) | Element::StructuralColumn(_) | Element::Beam(_)) {
             let cat = e.category();
             let type_name = match e {
-                Element::StructuralColumn(c) => c.type_name.as_str(),
+                Element::Column(c) | Element::StructuralColumn(c) => c.type_name.as_str(),
                 Element::Beam(r) => r.type_name.as_str(),
                 _ => "",
             };
@@ -596,7 +604,7 @@ pub fn eval(m: &Model, t: &Takeoff) -> Result<Eval, String> {
                     ));
                     continue;
                 }
-                let mut volume = band.volume(m, e);
+                let mut volume = band.volume();
                 if let Some(change) = changes.get(&Some(band.flat)) {
                     volume = (volume + change).max(0.0);
                 }
@@ -696,10 +704,8 @@ pub fn eval(m: &Model, t: &Takeoff) -> Result<Eval, String> {
         // nothing there — and what no cell covers with the element's, so the
         // substrate laid over the whole slab still counts outside the rooms.
         // The cells and the rest together are the element's net area, neither
-        // more nor less — save the strip a demolished wall stood on between two
-        // parts of the slab, which one part's cell closes and counts once, as
-        // the drawing paints it: a division claiming more than the element and
-        // that strip together is scaled back to it and said, never summed twice.
+        // more nor less: a division claiming more than the element is scaled
+        // back to it and said, never summed twice.
         let divided: Vec<crate::model::OutlineRegion> = match e {
             Element::Floor(_) | Element::Ceiling(_) => crate::room_outline::division(m, e, *id, &last_phase),
             _ => crate::room_outline::regions_at(m, e, None).map(|regions| regions.to_vec()).unwrap_or_default(),
@@ -725,19 +731,27 @@ pub fn eval(m: &Model, t: &Takeoff) -> Result<Eval, String> {
                     crate::room_outline::region_statuses(m, e, region, None),
                 ));
             }
-            let strip = if covered > area.net + 1.0 { crate::room_outline::demolished_strip_allowance(m, e, &last_phase) } else { 0.0 };
-            if covered > area.net + 1.0 + strip {
+            // The strip where a demolished wall stood closes into one
+            // ceiling part from outside its outline: that ground is the
+            // element's to count once, not a claim over it twice.
+            let net = area.net
+                + match e {
+                    Element::Floor(f) => crate::room_outline::outside_area(&f.boundary, &f.openings, &divided),
+                    Element::Ceiling(c) => crate::room_outline::outside_area(&c.boundary, &c.openings, &divided),
+                    _ => 0.0,
+                };
+            if covered > net + 1.0 {
                 warnings.insert(format!(
                     "{id}: its room regions cover {:.2} m² of its {:.2} m²; counted scaled to the element, not twice",
                     covered / 1e6,
-                    area.net / 1e6
+                    net / 1e6
                 ));
-                let scale = if covered > 0.0 { area.net / covered } else { 0.0 };
+                let scale = if covered > 0.0 { net / covered } else { 0.0 };
                 for portion in &mut portions {
                     portion.1 *= scale;
                 }
             } else {
-                let rest = area.net - covered;
+                let rest = net - covered;
                 if rest > 1.0 {
                     portions.push((layers.clone(), rest, false, own_statuses.clone()));
                 }

@@ -40,6 +40,8 @@ use egui::{
 };
 use serde_json::{Value, json};
 
+mod element_revisions;
+
 /// Whether a composition dialog's action may run in this frame, recording that it
 /// did. egui may discard a pass and run the dialog again in the same frame with the
 /// same click — a grid whose rows just swapped is exactly what asks for that — and
@@ -355,6 +357,21 @@ fn region_edit_refusal(model: &Model, edits: &[RegionCompositionEdit]) -> Option
     })
 }
 
+/// One sitting of configuring a member's finishes: the phase and side being shown,
+/// their layers as they stand in the editor, whether they go to every side, and the
+/// draft holding the phases edited so far. Kept in the app, as the wall's and the
+/// ceiling's are.
+pub(crate) struct MemberCompositionDialog {
+    id: Id,
+    phase: String,
+    side: MemberSide,
+    layers: Vec<Layer>,
+    all: bool,
+    draft: bimcraft_core::member_finish::MemberCompositionDraft,
+}
+
+use crate::framing_diagram::On;
+use crate::framing_system_type::{Ask, SystemRows};
 use crate::icons::{self, Icon};
 use crate::key_tables;
 use crate::lang::{self, t, tf};
@@ -425,6 +442,10 @@ enum Kind {
     VolumeShown,
     /// A family's volume in mm³: shown in m³ or ft³.
     Mm3Shown,
+    /// A family's power in watts: shown in kW or Btu/h.
+    PowerShown,
+    /// A family's airflow in m³/h: shown in m³/h or cfm.
+    AirflowShown,
     /// A mass in kg, read only: shown in kg or lb.
     Weight,
     /// A density in kg/m³, read only: shown in kg/m³ or lb/ft³.
@@ -468,6 +489,11 @@ enum Kind {
     ScopeBox,
     /// A percent, 0 to 100, on a slider: set once it is let go, one undo step.
     Percent,
+    /// The beam type a framing system lays: its type's (By Type), or one of the project's, a drop-down.
+    BeamType,
+    /// The way a framing system's beams run, `x`, `y` or degrees in the model: shown and typed in degrees, or blank as its
+    /// type says.
+    Bearing,
 }
 
 use Kind::*;
@@ -497,6 +523,11 @@ fn relevant(e: &Value, key: &str) -> bool {
     match (e["shape"].as_str(), key) {
         (Some(shape), "centre_mark") => matches!(shape, "arc" | "circle"),
         (Some(_), "revision") => !e["cloud"].is_null(),
+        // A truss's height is its roof's while it is under one, and typed while it isn't.
+        (_, "overall_height") if e["category"] == "truss" => !e["attach_top"].is_null(),
+        (_, "height") if e["category"] == "truss" => e["attach_top"].is_null(),
+        // How many, how far apart and how far: of a run of them alone.
+        (_, "trusses" | "spacing" | "run") if e["category"] == "truss" => !e["run"].is_null(),
         // A wall's Top Offset is from its top constraint: an unconnected wall stands `height` tall and has none.
         (_, "top_offset") => !e["top_level"].is_null(),
         // Opening Area is for a family that cuts its host, or a door's or a window's rectangle.
@@ -512,6 +543,11 @@ fn relevant(e: &Value, key: &str) -> bool {
         (_, "slope" | "rafter_cut" | "fascia_depth") => e["extrusion"].is_null(),
         // A floor's joists run some way only once it's framed.
         (_, "framing_angle") => !e["framing"].is_null(),
+        // What a framing system lays, of one that lays beams; and the system of a beam that one laid.
+        (_, "beams.layout") => !e["beams"].is_null() && e["beams"]["spacing_rule"] != "maximum",
+        (_, k) if k.starts_with("beams.") => !e["beams"].is_null(),
+        (_, "framing_system") => !e["framing_system"].is_null(),
+        (_, "level" | "host") if e["category"] == "framingsystem" => !e[key].is_null(),
         // A toposolid's Cut, Fill and Net Cut/Fill are a graded region's, against the ground it was graded from.
         // Its Excavation is what its floors, walls and foundations dig out of it: a row once something does.
         (_, "cut_m3" | "fill_m3" | "net_cut_fill_m3" | "excavation_m3") => !e[key].is_null(),
@@ -570,6 +606,15 @@ const SUBDIVISION: &[Row] = &[
 
 /// What a room not placed yet has: no level, no size and no place.
 const UNPLACED_ROOM: &[Row] = &[("Identity Data", "number", "Number", Text), ("Identity Data", "name", "Name", Text)];
+
+/// A creeper: its plant and its leaves are its type's, in Type Properties.
+const CREEPER: &[Row] = &[
+    ("Constraints", "level", "Level", Level),
+    ("Identity Data", "name", "Name", Text),
+    ("Planting", "count", msg!("Leaves"), Shown),
+    ("Dimensions", "area_m2", "Area", AreaShown),
+    ("Dimensions", "slope", msg!("Slope"), Shown),
+];
 
 /// A hedge: its plants are worked out from these and its line, never kept.
 const HEDGE: &[Row] = &[
@@ -640,6 +685,7 @@ fn rows(category: &str) -> &'static [Row] {
             ("Other", "flip_hand", msg!("Flip Hand"), Flag),
             ("Other", "slanted", msg!("Slanted with Wall"), Flag),
             ("Other", "swap_rooms", msg!("Swap From and To Room"), Flag),
+            ("Other", "no_leaf", msg!("Aperture (Opening)"), Flag),
             ("Other", "code_check", msg!("Building Code"), Shown),
         ],
         "window" => &[
@@ -720,6 +766,25 @@ fn rows(category: &str) -> &'static [Row] {
             ("Constraints", "wall", "Host Wall", Link),
             ("Constraints", "back", msg!("Distance Back from Gutter"), Limit(msg!("Automatic"))),
             ("Dimensions", "length", "Length", LengthShown),
+            ("Identity Data", "mark", "Mark", Text),
+        ],
+        "truss" => &[
+            ("Constraints", "level", msg!("Reference Level"), Level),
+            ("Constraints", "offset", "Height Offset From Level", Length),
+            ("Constraints", "attach_top", "Top is Attached", Attached),
+            ("Constraints", "note", msg!("Truss Notes"), ShownIf),
+            ("Structural", "trusses", msg!("Number of Trusses"), Shown),
+            ("Structural", "plies", msg!("Plies"), Number),
+            ("Structural", "spacing", msg!("Spacing"), Length),
+            ("Structural", "run", msg!("Run Length"), Length),
+            ("Dimensions", "length", msg!("Span"), LengthShown),
+            ("Dimensions", "overall_height", msg!("Truss Height"), LengthShown),
+            ("Dimensions", "height", msg!("Truss Height"), Length),
+            ("Dimensions", "heel_start", msg!("Heel at Start"), LengthShown),
+            ("Dimensions", "heel_end", msg!("Heel at End"), LengthShown),
+            ("Dimensions", "overhang_start", msg!("Overhang at Start"), Limit(msg!("To the roof's edge"))),
+            ("Dimensions", "overhang_end", msg!("Overhang at End"), Limit(msg!("To the roof's edge"))),
+            ("Dimensions", "volume_m3", "Volume", VolumeShown),
             ("Identity Data", "mark", "Mark", Text),
         ],
         "hardscape" => &[
@@ -817,6 +882,7 @@ fn rows(category: &str) -> &'static [Row] {
             ("Dimensions", "count", msg!("Count"), Shown),
             ("Dimensions", "seed", msg!("Seed"), Number),
         ],
+        "creeper" => CREEPER,
         "propertyline" => &[
             ("Constraints", "level", "Level", Level),
             ("Identity Data", "name", "Name", Text),
@@ -1056,6 +1122,7 @@ fn rows(category: &str) -> &'static [Row] {
         ],
         // A beam and a strip footing are runs with their quantities too, which a pipe has none of.
         "beam" | "stripfooting" => &[
+            ("Constraints", "framing_system", "Framing System", Link),
             ("Constraints", "level", msg!("Reference Level"), Level),
             ("Constraints", "offset", msg!("Start Level Offset"), Length),
             ("Constraints", "end_offset", msg!("End Level Offset"), Limit(msg!("Same as start"))),
@@ -1068,6 +1135,37 @@ fn rows(category: &str) -> &'static [Row] {
             ("Dimensions", "formwork_m2", msg!("Formwork Area"), AreaShown),
             ("Quantities", "rebar_kg", msg!("Rebar Weight"), Weight),
             ("Quantities", "rebar_ratio", msg!("Rebar Ratio"), Ratio),
+        ],
+        // What it lays is its type's until it says otherwise itself; blank, it is its type's again.
+        "framingsystem" => &[
+            ("Constraints", "level", "Level", Level),
+            ("Constraints", "offset", "Offset", Length),
+            ("Constraints", "host", "Host", Link),
+            (msg!("Pattern"), "beams.beam_type", msg!("Beam Type"), BeamType),
+            ("Pattern", "beams.start", "Start Offset", Limit(msg!("By Type"))),
+            (
+                "Pattern",
+                "beams.spacing_rule",
+                msg!("Spacing Rule"),
+                Choice(&[("fixed", msg!("Fixed")), ("maximum", msg!("Maximum")), ("", msg!("By Type"))]),
+            ),
+            ("Pattern", "beams.spacing", "Spacing", Limit("By Type")),
+            ("Pattern", "beams.actual_spacing", msg!("Actual Spacing"), LengthShown),
+            ("Pattern", "beams.end", "End Offset", Limit("By Type")),
+            (
+                "Pattern",
+                "beams.layout",
+                "Layout",
+                Choice(&[("start", msg!("Start")), ("end", msg!("End")), ("centre", msg!("Centre")), ("", msg!("By Type"))]),
+            ),
+            ("Pattern", "beams.direction", "Direction", Bearing),
+            ("Dimensions", "count", msg!("Members"), Shown),
+            ("Identity Data", "name", "Name", Text),
+        ],
+        "structuralframing" => &[
+            ("Constraints", "system", "Framing System", Link),
+            ("Constraints", "host", "Host", Link),
+            ("Dimensions", "length", "Length", LengthShown),
         ],
         // Their system is their type's; a sloping pipe's arrow in plan is each one's own to show.
         "pipe" => &[
@@ -1129,6 +1227,7 @@ fn rows(category: &str) -> &'static [Row] {
             ("Constraints", "height", "Unconnected Height", Height),
             ("Constraints", "base_offset", msg!("Base Offset"), Length),
             ("Constraints", "top_offset", msg!("Top Offset"), Length),
+            ("Constraints", "extend_below", msg!("Extend Below Base"), Length),
             (
                 "Constraints",
                 "line",
@@ -1530,10 +1629,12 @@ pub(crate) fn icon(category: &str) -> Icon {
         "elevation" => Icon::Elevation,
         "tag" => Icon::Tag,
         "soffit" => Icon::Soffit,
+        "creeper" => Icon::Creeper,
         "fascia" => Icon::Fascia,
         "dormercut" => Icon::DormerCut,
         "gutter" => Icon::Gutter,
         "downspout" => Icon::Downspout,
+        "truss" => Icon::Truss,
         "schedule" => Icon::Schedule,
         "3d view" => Icon::View3D,
         "column" | "structuralcolumn" => Icon::Column,
@@ -1750,12 +1851,20 @@ fn has_length_unit(text: &str) -> bool {
     text.ends_with("mm") || text.ends_with("cm") || text.ends_with('m') || text.contains('\'') || text.ends_with('"')
 }
 
+/// A power or an airflow in the project's units, with its unit where `show`.
+fn measured((x, unit): (f64, &str), show: bool) -> String {
+    let number = format!("{}", (x * 1e3).round() / 1e3 + 0.0);
+    if show { format!("{number} {unit}") } else { number }
+}
+
 /// A family's value as Family Types shows it: a length in the project's units, an area in m² or ft², a volume in m³ or ft³.
 pub(crate) fn family_shown(kind: Holds, raw: &str, units: Units, show_units: bool, display: &bimcraft_core::units::DisplayUnits) -> String {
     let Ok(x) = raw.trim().parse::<f64>() else {
         return raw.to_string();
     };
     let q = match kind {
+        Holds::Power => return measured(units.power(x), show_units),
+        Holds::Airflow => return measured(units.airflow(x), show_units),
         Holds::Length => bimcraft_core::units::Quantity::Length,
         Holds::Area => bimcraft_core::units::Quantity::Area,
         Holds::Volume => bimcraft_core::units::Quantity::Volume,
@@ -1811,6 +1920,8 @@ pub(crate) fn family_typed(kind: Holds, text: &str, units: Units) -> Result<Stri
         Holds::Length => units.parse(typed).map(plain).ok_or_else(|| tf("`{}` is not a length", &[typed])),
         Holds::Area => area_mm2(typed, units).map(plain).ok_or_else(|| tf("`{}` is not an area", &[typed])),
         Holds::Volume => volume_mm3(typed, units).map(plain).ok_or_else(|| tf("`{}` is not a volume", &[typed])),
+        Holds::Power => units.parse_power(typed).map(plain).ok_or_else(|| tf("`{}` is not a number", &[typed])),
+        Holds::Airflow => units.parse_airflow(typed).map(plain).ok_or_else(|| tf("`{}` is not a number", &[typed])),
         Holds::Angle => number(typed.trim_end_matches('°').trim()).map(plain).ok_or_else(|| tf("`{}` is not an angle", &[typed])),
         _ => Ok(typed.to_string()),
     }
@@ -1975,6 +2086,8 @@ fn shown(kind: Kind, v: &Value, f: &Format) -> String {
             let number = format!("{:.*}", f.places(q), f.round_for(q, volume));
             f.render(q, number, &format!("{:.*}", f.places(q), 0.0), unit)
         }),
+        PowerShown => each(&|x| measured(f.units.power(x), f.show_units)),
+        AirflowShown => each(&|x| measured(f.units.airflow(x), f.show_units)),
         Mm3Shown => each(&|x| {
             let q = bimcraft_core::units::Quantity::Volume;
             let (volume, unit) = f.display.volume(f.units, x);
@@ -2005,6 +2118,10 @@ fn shown(kind: Kind, v: &Value, f: &Format) -> String {
             f.render(q, number, &format!("{:.*}", f.places(q), 0.0), unit)
         }),
         Values => each(&read_length),
+        Bearing => match v {
+            Value::String(s) => bimcraft_core::framing::beams::bearing(Some(s)).map_or_else(|_| s.clone(), |d| shown(Angle, &json!(d), f)),
+            _ => String::new(),
+        },
         _ => text(v),
     }
 }
@@ -2023,12 +2140,17 @@ fn parse(kind: Kind, s: &str, units: Units) -> Result<Value, String> {
         CloudArc if s.trim().is_empty() => Ok(json!(bimcraft_core::revisions::PAPER)),
         CloudArc => length(s).map(|x| json!(x)),
         Limit(_) => length(s).map(|x| json!(x)),
-        NumberOr(_) if s.trim().is_empty() => Ok(Value::Null),
+        NumberOr(_) | Bearing if s.trim().is_empty() => Ok(Value::Null),
         NumberOr(_) => parse(Number, s, units),
+        Bearing => bimcraft_core::framing::beams::bearing(Some(s))
+            .map(|d| json!(bimcraft_core::framing::beams::direction_name(d)))
+            .map_err(|_| tf("`{}` is not an angle", &[s.trim()])),
         AreaShown => area_parsed(s, units),
         Mm2Shown => area_mm2_parsed(s, units),
         VolumeShown => volume_parsed(s, units),
         Mm3Shown => volume_mm3_parsed(s, units),
+        PowerShown => units.parse_power(s).map(|x| json!(x)).ok_or_else(|| tf("`{}` is not a number", &[s])),
+        AirflowShown => units.parse_airflow(s).map(|x| json!(x)).ok_or_else(|| tf("`{}` is not a number", &[s])),
         Outline if s.trim().is_empty() => Ok(Value::Null),
         Outline => s.split(';').map(|corner| parse(Point, corner, units)).collect::<Result<Vec<_>, _>>().map(Value::Array),
         // Lengths with feet and inches hold spaces: a comma parts x from y.
@@ -2246,12 +2368,17 @@ pub(crate) struct OriginalLength {
 }
 
 impl OriginalLength {
-    fn new(m: &Model, value: f64) -> Self {
+    pub(crate) fn new(m: &Model, value: f64) -> Self {
         Self { text: m.field(value), value, edited: false }
     }
 
-    fn parse(&self, units: Units, typed: &str) -> Option<f64> {
-        if !self.edited && typed == self.text { Some(self.value) } else { units.parse(typed) }
+    /// The value itself, while its text is as it was shown.
+    fn untouched(&self, typed: &str) -> Option<f64> {
+        (!self.edited && typed == self.text).then_some(self.value)
+    }
+
+    pub(crate) fn parse(&self, units: Units, typed: &str) -> Option<f64> {
+        self.untouched(typed).or_else(|| units.parse(typed))
     }
 }
 
@@ -2491,7 +2618,7 @@ impl BimApp {
 /// The Type Properties dialog: a type of a category, and its parameters as typed; a layered
 /// type's layers, too.
 pub(crate) struct TypeDialog {
-    category: &'static str,
+    pub(crate) category: &'static str,
     name: String,
     /// Whether the user's setting shows units in values when this dialog was opened.
     show_units: bool,
@@ -2525,6 +2652,8 @@ pub(crate) struct TypeDialog {
     pub(crate) fascia_profile: Option<Option<Choice>>,
     /// A room type's own: its rooms' floor and ceiling, and their colour on plans.
     pub(crate) room: Option<RoomRows>,
+    /// A truss type's own: its layout and its sections.
+    pub(crate) truss: Option<crate::truss_ui::TrussRows>,
     /// A framing type's own: its spacing, plates, openings, joins, material and stock.
     pub(crate) framing: Option<FramingRows>,
     /// A wall's, floor's or roof's framing type, as picked and as it was ("" for none): every element of the type is framed
@@ -2533,10 +2662,11 @@ pub(crate) struct TypeDialog {
     /// A sheet type's title block, "Family: Type", as picked and as it was ("" for none): every sheet of the type has it.
     pub(crate) title_block: Option<(String, String)>,
     /// A framing type's dialog opened from a wall type's Framing: that wall type, which OK frames with the type shown.
-    pub(crate) framing_for: Option<String>,
-    /// A Framing System type's own: the one Framing Rule it follows.
+    pub(crate) framing_for: Option<(&'static str, String)>,
+    /// A Framing System type's own: the beams it lays, or the one Framing Rule it follows.
     pub(crate) system: Option<SystemRows>,
-    /// A dialog opened from this one (a Framing Rule from its Framing System type): this one, to return to when it closes.
+    /// A dialog opened from this one (a beam type or a Framing Rule, from its Framing System type): this one, to return to when it
+    /// closes.
     pub(crate) back: Option<Box<TypeDialog>>,
     /// The type's values of the project's type parameters, as typed.
     project: Vec<TypeValue>,
@@ -2544,8 +2674,12 @@ pub(crate) struct TypeDialog {
     stair: Option<crate::stairtype::StairDraft>,
     /// A ramp type's structure and how plans draw it.
     ramp: Option<crate::stairtype::RampDraft>,
+    /// A creeper type's own: its plant and its leaves.
+    pub(crate) creeper: Option<crate::site::creeper::CreeperRows>,
     /// A curtain wall type's pattern and how thick that makes it: it has no fields or layers to type.
     curtain: Option<(bimcraft_core::curtain::CurtainLayout, f64)>,
+    /// A column's or a beam's type: its kind, its segments and their sections, or its family.
+    pub(crate) member: Option<crate::membertype::MemberRows>,
     /// A railing type as it is: its parts are made in Edit Railing, so it has no fields; a duplicate copies them.
     railing: Option<bimcraft_core::model::RailingType>,
     /// Its connection, straight sections and plan display, as typed.
@@ -2695,19 +2829,23 @@ impl RoomRows {
     }
 }
 
-/// The groups a framing type's parameters are under, in order: what walls, floors and roofs share, a wall's, what floors and
-/// roofs share, a floor's, a roof's, and the rest.
-const FRAMING_GROUPS: [&str; 9] = [
-    "Construction",
-    "Walls",
-    msg!("Wall Openings"),
-    msg!("Wall Joins"),
-    msg!("Floors and Roofs"),
-    msg!("Floors"),
-    msg!("Roofs"),
-    "Materials and Finishes",
-    "Other",
-];
+/// The groups a framing type's parameters are under where it frames `on`, in order: the settings that build that, and no other's.
+fn framing_groups(on: On) -> &'static [&'static str] {
+    match on {
+        On::Walls => &["Construction", "Walls", msg!("Wall Openings"), msg!("Wall Joins"), "Materials and Finishes", "Sections", "Other"],
+        On::Floors => &["Construction", msg!("Floors"), "Materials and Finishes", "Sections", "Other"],
+        On::Roofs => &["Construction", msg!("Roofs"), "Materials and Finishes", "Sections", "Other"],
+        On::Contours => &["Construction", "Materials and Finishes", "Sections"],
+    }
+}
+
+/// The group of the settings floors and roofs share, which each lists among its own.
+const FLOORS_AND_ROOFS: &str = "Floors and Roofs";
+
+/// Whether a field under `field`'s group is listed under group `shown`.
+fn framing_group(field: &str, shown: &str) -> bool {
+    field == shown || (field == FLOORS_AND_ROOFS && matches!(shown, "Floors" | "Roofs"))
+}
 
 /// What a framing type's field holds, as typed.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2742,20 +2880,20 @@ const FRAMING_FIELDS: [(&str, &str, Option<usize>, &str, Typed); 20] = [
     ("Wall Openings", "window_rough", Some(1), msg!("Window Rough Opening: Added Height"), Typed::Length),
     ("Wall Openings", "door_rough", Some(0), msg!("Door Rough Opening: Added Width"), Typed::Length),
     ("Wall Openings", "door_rough", Some(1), msg!("Door Rough Opening: Added Height"), Typed::Length),
-    ("Floors and Roofs", "lap", None, msg!("Lap at Supports"), Typed::Length),
-    ("Floors and Roofs", "bridging", None, msg!("Bridging Spacing"), Typed::Length),
-    ("Floors and Roofs", "trimmers", None, msg!("Trimmer and Header Plies"), Typed::Count),
+    (FLOORS_AND_ROOFS, "lap", None, msg!("Lap at Supports"), Typed::Length),
+    (FLOORS_AND_ROOFS, "bridging", None, msg!("Bridging Spacing"), Typed::Length),
+    (FLOORS_AND_ROOFS, "trimmers", None, msg!("Trimmer and Header Plies"), Typed::Count),
     ("Other", "stock", None, msg!("Stock Lengths"), Typed::Lengths),
 ];
 
 /// A framing type's yes-or-no fields: its group, its key and its label.
 const FRAMING_FLAGS: [(&str, &str, &str); 3] = [
-    ("Floors and Roofs", "rim", msg!("Rim Joists and Eave Boards")),
+    (FLOORS_AND_ROOFS, "rim", msg!("Rim Joists and Eave Boards")),
     ("Floors", "under_partitions", msg!("Joists Under Partitions")),
     ("Roofs", "ridge", msg!("Ridge Board")),
 ];
 
-/// How wide a framing type's picture is in its Type Properties, beside the list.
+/// How wide a framing type's picture, or a Framing System type's, is in its Type Properties, beside the list.
 const FRAMING_PICTURE: f32 = 340.0;
 
 /// A framing type's choices: its key, its group, its label, and each value with its label.
@@ -2772,6 +2910,8 @@ const FRAMING_CHOICES: [FramingChoice; 3] = [
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FramingRows {
     was: Value,
+    /// What the dialog shows it framing, by its tabs: the settings and the picture of walls, of floors or of roofs.
+    pub(crate) on: On,
     /// `FRAMING_FIELDS` as shown, and as typed.
     shown: Vec<String>,
     typed: Vec<String>,
@@ -2796,7 +2936,7 @@ pub(crate) struct FramingRows {
 type HeaderRow = (String, String, String, bool, String);
 
 impl FramingRows {
-    fn new(m: &Model, name: &str) -> FramingRows {
+    fn new(m: &Model, name: &str, on: On) -> FramingRows {
         let was = json!(m.types.framing.get(name).cloned().unwrap_or_default());
         let units = m.units;
         let shown: Vec<String> = FRAMING_FIELDS
@@ -2847,6 +2987,7 @@ impl FramingRows {
             })
             .collect();
         FramingRows {
+            on,
             typed: shown.clone(),
             shown,
             picked,
@@ -2861,6 +3002,21 @@ impl FramingRows {
         }
     }
 
+    /// Walls, Floors and Roofs, over the list: what the settings and the picture under them are for.
+    fn tabs(&mut self, ui: &mut Ui) {
+        if self.on == On::Contours {
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(t(msg!("Settings for:"))).color(pal().muted));
+            for (on, name) in On::TABS {
+                if ui.selectable_label(self.on == on, t(name)).clicked() && self.on != on {
+                    (self.on, self.part) = (on, None);
+                }
+            }
+        });
+    }
+
     /// The labels of the rows the member picked in the picture is built by, as the list shows them.
     pub(crate) fn lit(&self) -> Vec<String> {
         self.part.map_or_else(Vec::new, |p| p.rows().iter().map(|l| t(l).to_string()).collect())
@@ -2868,8 +3024,8 @@ impl FramingRows {
 
     /// Its rows under `group`.
     fn rows(&mut self, tb: &mut typeprops::Table, group: &str, materials: &[String], units: Units) {
-        for ((g, _, _, label, kind), typed) in FRAMING_FIELDS.iter().zip(&mut self.typed) {
-            if *g == group {
+        for ((g, key, _, label, kind), typed) in FRAMING_FIELDS.iter().zip(&mut self.typed) {
+            if framing_group(g, group) && self.on.takes(key) {
                 tb.text(t(label), typed, if matches!(kind, Typed::Count | Typed::Text) { "" } else { units.name() });
             }
         }
@@ -2885,13 +3041,13 @@ impl FramingRows {
             }
         }
         for ((g, _, label), on) in FRAMING_FLAGS.iter().zip(&mut self.flags) {
-            if *g == group {
+            if framing_group(g, group) {
                 tb.check(t(label), on);
             }
         }
         if group == "Sections" {
-            let sections = &mut self.sections;
-            tb.full(|ui| sections_editor(ui, sections, materials));
+            let (sections, on) = (&mut self.sections, self.on);
+            tb.full(|ui| sections_editor(ui, sections, materials, on));
         }
         if group == "Wall Openings" {
             let lit = self.part == Some(crate::framing_diagram::Part::Header);
@@ -2984,15 +3140,6 @@ impl FramingRows {
     }
 }
 
-/// A Framing System type's own: the one Framing Rule it follows. Every setting is that rule's, so the type adds nothing
-/// beside it; Edit, New and Delete work on the rule from here.
-pub(crate) struct SystemRows {
-    framing_type: String,
-    edit_framing: bool,
-    new_framing: bool,
-    delete_framing: bool,
-}
-
 /// One role's section in a Framing Rule, as typed.
 #[derive(Clone, Debug, PartialEq)]
 struct SectionRow {
@@ -3005,59 +3152,20 @@ struct SectionRow {
     density: String,
 }
 
-impl SystemRows {
-    fn new(m: &Model, name: &str) -> SystemRows {
-        let t = m.types.framing_system.get(name).cloned().unwrap_or_default();
-        SystemRows { framing_type: t.framing_type.unwrap_or_default(), edit_framing: false, new_framing: false, delete_framing: false }
-    }
-
-    fn rows(&mut self, tb: &mut typeprops::Table, group: &str, m: &Model, _materials: &[String]) {
-        if group != "Construction" {
-            return;
-        }
-        tb.row(t("Framing Rule"), |ui, l| {
-            let names: Vec<String> = m.types.framing.keys().cloned().collect();
-            let shown = if self.framing_type.is_empty() { t("None").to_string() } else { self.framing_type.clone() };
-            let c = ComboBox::from_id_salt("framing-system-type-framing-type").selected_text(shown).width(180.0).show_ui(ui, |ui| {
-                for name in &names {
-                    ui.selectable_value(&mut self.framing_type, name.clone(), name);
-                }
-            });
-            c.response.labelled_by(l);
-            let can_edit = !self.framing_type.is_empty();
-            if ui.add_enabled(can_edit, Button::new(t("Edit"))).clicked() {
-                self.edit_framing = true;
-            }
-            if ui.button(t("New")).clicked() {
-                self.new_framing = true;
-            }
-            if ui.add_enabled(can_edit, Button::new(t("Delete"))).clicked() {
-                self.delete_framing = true;
-            }
-        });
-    }
-
-    fn params(&self, p: &mut Value) -> Result<(), String> {
-        if self.framing_type.trim().is_empty() {
-            return Err(t("Choose a Framing Rule, or make one with New").to_string());
-        }
-        p["framing_type"] = json!(self.framing_type);
-        Ok(())
-    }
-}
-
-/// The section each role's members take, row by row: a Framing Rule's own sections.
-fn sections_editor(ui: &mut Ui, sections: &mut Vec<SectionRow>, materials: &[String]) {
+/// The section each role's members take, row by row, the roles of what the dialog shows it framing (`on`): a Framing Rule's own
+/// sections.
+fn sections_editor(ui: &mut Ui, sections: &mut Vec<SectionRow>, materials: &[String], on: On) {
     ui.label(RichText::new(t("The section each role's members take, by role.")).weak());
     let mut remove = None;
+    let here = |role: &str| on.roles().iter().any(|r| r.name() == role);
     Grid::new("framing-sections").num_columns(8).striped(true).spacing(vec2(6.0, 3.0)).show(ui, |ui| {
         for h in [msg!("Role"), msg!("Width"), msg!("Depth"), msg!("Plies"), msg!("Plies Axis"), msg!("Material"), msg!("Density"), ""] {
             ui.label(RichText::new(t(h)).small().strong());
         }
         ui.end_row();
-        for (i, row) in sections.iter_mut().enumerate() {
+        for (i, row) in sections.iter_mut().enumerate().filter(|(_, row)| here(&row.role)) {
             ComboBox::from_id_salt(("framing-section-role", i)).selected_text(&row.role).width(100.0).show_ui(ui, |ui| {
-                for role in bimcraft_core::framing::Role::ALL {
+                for role in on.roles() {
                     ui.selectable_value(&mut row.role, role.name().to_string(), role.name());
                 }
             });
@@ -3088,8 +3196,11 @@ fn sections_editor(ui: &mut Ui, sections: &mut Vec<SectionRow>, materials: &[Str
         sections.remove(i);
     }
     if ui.button(t("Insert Section")).clicked() {
+        // One of a role that has none yet, the commonest first.
+        let taken = |role: &&bimcraft_core::framing::Role| sections.iter().any(|s| s.role == role.name());
+        let role = on.roles().iter().find(|r| !taken(r)).or(on.roles().first()).map_or("stud", |r| r.name());
         sections.push(SectionRow {
-            role: "stud".into(),
+            role: role.into(),
             width: "38".into(),
             depth: "89".into(),
             plies: "1".into(),
@@ -3245,11 +3356,14 @@ impl TypeDialog {
         let curtain =
             (category == "wall").then(|| m.types.wall.get(&name)).flatten().and_then(|t| t.curtain.clone().map(|l| (l, t.thickness)));
         let railing = (category == "railing").then(|| m.types.railing.get(&name).cloned()).flatten();
-        let fields = if curtain.is_some() || railing.is_some() { Vec::new() } else { fields };
+        let member = crate::membertype::MemberRows::new(m, category, &name);
+        let shape = shape.filter(|_| member.is_none());
+        let fields = if curtain.is_some() || railing.is_some() || member.is_some() { Vec::new() } else { fields };
         let name_of = name.clone();
         let project = type_values(m, category, m.library.guid(&LibKind::Type(category.to_string()), &name), show_units);
         let stair = (category == "stair").then(|| crate::stairtype::StairDraft::new(m, &name_of));
         let ramp = (category == "ramp").then(|| crate::stairtype::RampDraft::new(m, &name_of));
+        let framing = (category == "framing").then(|| FramingRows::new(m, &name_of, On::of(m, &name_of, &elements)));
         TypeDialog {
             category,
             show_units,
@@ -3271,7 +3385,8 @@ impl TypeDialog {
             shape,
             fascia_profile,
             room: (category == "room").then(|| RoomRows::new(m, &name_of)),
-            framing: (category == "framing").then(|| FramingRows::new(m, &name_of)),
+            truss: (category == "truss").then(|| crate::truss_ui::TrussRows::new(m, &name_of)).flatten(),
+            framing,
             framing_for: None,
             system: (category == "framingsystem").then(|| SystemRows::new(m, &name_of)),
             back: None,
@@ -3291,6 +3406,8 @@ impl TypeDialog {
             project,
             stair,
             ramp,
+            member,
+            creeper: (category == "creeper").then(|| crate::site::creeper::CreeperRows::new(m, &name_of)).flatten(),
             curtain,
             railing_rows: railing.as_ref().map(|t| crate::railingtype::RailingRows::new(m, t)),
             railing,
@@ -3316,9 +3433,13 @@ impl TypeDialog {
         let framing_for = self.framing_for.take();
         let back = self.back.take();
         let show_units = self.show_units;
+        let on = self.framing.as_ref().map(|f| f.on);
         *self = TypeDialog::new(m, self.category, name, std::mem::take(&mut self.elements), show_units);
         self.framing_for = framing_for;
         self.back = back;
+        if let (Some(f), Some(on)) = (&mut self.framing, on) {
+            f.on = on;
+        }
     }
 
     /// The type shown as the model has it now, what Edit Pattern changed among it.
@@ -3487,17 +3608,26 @@ impl TypeDialog {
             p["profile"] = json!(c.family);
             p["profile_type"] = json!(c.type_name);
         }
+        if let Some(member) = &self.member {
+            member.params(&mut p, units)?;
+        }
         if let Some(routed) = &self.routed {
             routed.params(&mut p, units)?;
         }
         if let Some(room) = &self.room {
             room.params(&mut p, units)?;
         }
+        if let Some(truss) = &self.truss {
+            truss.params(&mut p, units, copy)?;
+        }
         if let Some(stair) = &self.stair {
             stair.params(&mut p, units)?;
         }
         if let Some(ramp) = &self.ramp {
             ramp.params(&mut p);
+        }
+        if let Some(creeper) = &self.creeper {
+            creeper.params(&mut p, units)?;
         }
         if let Some((l, _)) = &self.curtain {
             p["curtain"] = json!(l);
@@ -3507,7 +3637,7 @@ impl TypeDialog {
             framing.params(&mut p, units)?;
         }
         if let Some(system) = &self.system {
-            system.params(&mut p)?;
+            system.params(&mut p, units)?;
         }
         if let Some(r) = &self.railing {
             p["height"] = json!(r.height);
@@ -3532,6 +3662,7 @@ pub(crate) fn member_side_label(side: MemberSide) -> &'static str {
         MemberSide::Front => t("Front"),
         MemberSide::Back => t("Back"),
         MemberSide::Bottom => t("Bottom"),
+        MemberSide::Top => t("Top"),
     }
 }
 
@@ -3633,6 +3764,7 @@ impl BimApp {
             Some(crate::sketch::Of::HardscapeCentreline(_) | crate::sketch::Of::HardscapeArea(_) | crate::sketch::Of::Hardscape(_)) => {
                 return Subject::New("hardscape");
             }
+            Some(crate::sketch::Of::Creeper(_)) => return Subject::New("creeper"),
             _ => {}
         }
         // A soffit's boundary being sketched: the Type Selector and Properties of the soffit Finish makes, as Revit's.
@@ -3682,6 +3814,7 @@ impl BimApp {
             ([], Tool::Fascia, _) => Subject::New("fascia"),
             ([], Tool::Gutter, _) => Subject::New("gutter"),
             ([], Tool::Downspout, _) => Subject::New("downspout"),
+            ([], Tool::Truss(_), _) => Subject::New("truss"),
             ([], Tool::Dormer, _) => Subject::New("wall"),
             ([], Tool::Floor, _) => Subject::New("floor"),
             ([], Tool::Ceiling, _) => Subject::New("ceiling"),
@@ -3894,8 +4027,17 @@ impl BimApp {
             // A Framing System with no type yet (one made before types were given) takes one before its type is edited, so the
             // dialog never opens on an empty name and OK never hands `type` a nameless type.
             if category == "framingsystem" && name.trim().is_empty() {
-                let Some(sys_type) = self.ensure_system_type() else { return };
                 for id in &elements {
+                    // One that follows a Framing Rule goes on following it.
+                    let rule = match self.session.model.elements.get(*id) {
+                        Some(Element::FramingSystem(sys)) => sys.rule.framing_type.clone().filter(|r| !r.trim().is_empty()),
+                        _ => None,
+                    };
+                    let made = match rule {
+                        Some(rule) => self.system_type_of_rule(&rule),
+                        None => self.ensure_system_type(),
+                    };
+                    let Some(sys_type) = made else { return };
                     self.run("framing_system", json!({"id": id, "type": sys_type}));
                 }
                 self.edit_type();
@@ -3966,7 +4108,20 @@ impl BimApp {
             return;
         }
         let model = Arc::clone(&self.session.model);
+        // A group's member, Tab-selected outside Edit Group of it, is its group type's: only its values of the parameters that
+        // vary by group instance change here, the rest greyed.
+        let group_scope = self.session.group_scope();
+        if self.link_selected_cloud(ui, &model, group_scope.as_ref()) {
+            return;
+        }
+        let held = bimcraft_core::groups::held(&model, &self.selection, group_scope.as_ref());
         let subject = self.subject();
+        let cloud_object = match subject {
+            Subject::Element(id) => model.project_cloud(id).map(|cloud| (id, cloud)),
+            _ => None,
+        };
+        let cloud_group =
+            subject == Subject::Elements("revisioncloud") && self.palette_ids().iter().any(|id| model.project_cloud(*id).is_some());
         // A camera view picked on a plan: its Properties are its camera's, the same panel the 3D tab shows for it.
         let camera_view = match subject {
             Subject::Element(id) => matches!(model.elements.get(id), Some(Element::View3D(v)) if v.camera.is_some()),
@@ -3980,11 +4135,8 @@ impl BimApp {
             return;
         }
         let active_3d = self.active_3d();
-        // A group's member, Tab-selected outside Edit Group of it, is its group type's: only its values of the parameters that
-        // vary by group instance change here, the rest greyed.
-        let group_scope = self.session.group_scope();
-        let held = bimcraft_core::groups::held(&model, &self.selection, group_scope.as_ref());
-        if !crate::style::archicad() || self.family_doc() {
+        let project_cloud = cloud_object.is_some() || cloud_group;
+        if !project_cloud && (!crate::style::archicad() || self.family_doc()) {
             ui.add_enabled_ui(held.is_none(), |ui| self.type_selector(ui, &model, subject));
         }
         // A wall in place of a curtain wall's panel, or a door or window that fills one: under the Type Selector, a way
@@ -4003,7 +4155,10 @@ impl BimApp {
         let (filter, ids, rows) = match subject {
             Subject::Element(id) => match model.elements.get(id) {
                 Some(e) => (
-                    format!("{} (1)", lang::category(shown_category(&model, e), true)),
+                    match bimcraft_core::truss::callout::is_run(&model, id) {
+                        true => format!("{} (1)", t(msg!("Truss Row"))),
+                        false => format!("{} (1)", lang::category(shown_category(&model, e), true)),
+                    },
                     vec![id],
                     match e {
                         // A reference callout has no name of its own: its number, parent and region.
@@ -4048,23 +4203,8 @@ impl BimApp {
             Subject::CeilingPlan | Subject::View3D | Subject::Schedule => (self.view_title(self.sheet), Vec::new(), &[][..]),
         };
         let categories = self.selection_categories();
-        // A floor's and a ceiling's two buttons don't fit beside the filter label: they go on the line below it, where they cover
-        // nothing. A wall's likewise, unless it is a curtain wall: it has no layers to version. Every other subject keeps its
-        // buttons on the label's line.
-        let layered_id = match subject {
-            Subject::Element(id) if matches!(model.elements.get(id), Some(Element::Floor(_) | Element::Ceiling(_))) => Some(id),
-            _ => None,
-        };
-        let wall_id = match subject {
-            Subject::Element(id) if matches!(model.elements.get(id), Some(Element::Wall(w)) if !curtain_type(&model, &w.type_name)) => {
-                Some(id)
-            }
-            _ => None,
-        };
-        let member_id = match subject {
-            Subject::Element(id) if matches!(model.elements.get(id), Some(Element::StructuralColumn(_) | Element::Beam(_))) => Some(id),
-            _ => None,
-        };
+        // A room keeps its Room Merge & Cut button on the line below the filter label, where it covers nothing. A floor's,
+        // ceiling's, wall's and member's layers are Override Instance Layers' now, and Edit Type stays on the label's line.
         let room_id = match subject {
             Subject::Element(id) if matches!(model.elements.get(id), Some(Element::Room(_))) => Some(id),
             _ => None,
@@ -4074,8 +4214,7 @@ impl BimApp {
                 ui.label(&filter);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let below = layered_id.or(wall_id).or(member_id).or(room_id).is_some();
-                if !below && ui.add_enabled(self.can_edit_type(), Button::new(t("Edit Type"))).clicked() {
+                if !project_cloud && ui.add_enabled(self.can_edit_type(), Button::new(t("Edit Type"))).clicked() {
                     self.edit_type();
                 }
                 // Of several categories, the filter is a drop-down of them, as Revit's is: one picked is what the palette shows
@@ -4106,41 +4245,21 @@ impl BimApp {
                 }
             });
         });
-        if layered_id.or(wall_id).or(member_id).or(room_id).is_some() {
-            // Side by side where the palette is wide enough, else one under the other: never past its edge.
-            ui.horizontal_wrapped(|ui| {
-                let button = |label| Button::new(t(label)).wrap_mode(egui::TextWrapMode::Extend);
-                let can_edit = if wall_id.is_some() { self.can_edit_type() } else { self.type_subject().is_some() };
-                if ui.add_enabled(can_edit, button(msg!("Edit Type"))).clicked() {
-                    self.edit_type();
-                }
-                let refusal = member_id.and_then(|id| model.elements.get(id).and_then(|e| model.member_finish_refusal_at(id, e)));
-                // Room Merge & Cut works only in a floor plan, as its ribbon
-                // button says: disabled elsewhere, with the reason.
-                let room_elsewhere = room_id.is_some() && !self.in_floor_plan();
-                let compose = ui.add_enabled(
-                    refusal.is_none() && !room_elsewhere,
-                    button(if room_id.is_some() { msg!("Room Merge & Cut…") } else { msg!("Edit Instance Composition…") }),
-                );
-                let compose = match (&refusal, room_elsewhere) {
-                    (Some(why), _) => compose.on_hover_text(why.as_str()),
-                    (None, true) => compose.on_disabled_hover_text(t(
-                        "Room Merge & Cut works in a floor plan: open the floor plan of the level whose rooms are to be finished",
-                    )),
-                    (None, false) => compose,
-                };
-                if compose.clicked()
-                    && let Subject::Element(id) = subject
-                {
-                    match model.elements.get(id) {
-                        Some(Element::Room(_)) => self.open_room_merge_cut(ui.ctx(), Some(id)),
-                        Some(Element::Ceiling(_)) => self.open_ceiling_instance_composition(ui.ctx(), &model, id),
-                        Some(Element::Floor(_)) => self.open_floor_instance_composition(ui.ctx(), &model, id),
-                        Some(Element::Wall(_)) => self.open_wall_instance_composition(ui.ctx(), &model, id),
-                        _ => self.open_member_instance_composition(ui.ctx(), &model, id),
-                    }
-                }
-            });
+        if let Some(room_id) = room_id {
+            // Room Merge & Cut works only in a floor or ceiling plan, as its ribbon
+            // button says: disabled elsewhere, with the reason.
+            let room_elsewhere = !self.in_floor_plan();
+            let merge_cut = ui.add_enabled(!room_elsewhere, Button::new(t("Room Merge & Cut…")).wrap_mode(egui::TextWrapMode::Extend));
+            let merge_cut = if room_elsewhere {
+                merge_cut.on_disabled_hover_text(t(
+                    "Room Merge & Cut works in a floor or ceiling plan: open the plan of the level whose rooms are to be finished",
+                ))
+            } else {
+                merge_cut
+            };
+            if merge_cut.clicked() {
+                self.open_room_merge_cut(ui.ctx(), Some(room_id));
+            }
         }
         ui.add_space(4.0);
         if let Subject::Element(id) = subject {
@@ -4172,6 +4291,13 @@ impl BimApp {
             .on_hover_text(t(crate::parameters::GROUP_VALUES_TIP));
             ui.add_space(4.0);
         }
+        if let Some((id, cloud)) = cloud_object {
+            ui.add_enabled_ui(held.is_none(), |ui| self.project_cloud_properties(ui, &model, id, cloud));
+            return;
+        }
+        if cloud_group {
+            return;
+        }
         ui.add_enabled_ui(held.is_none(), |ui| {
             if let Subject::Element(id) = subject {
                 self.connected_finishes(ui, &model, id);
@@ -4190,10 +4316,13 @@ impl BimApp {
             if !ids.is_empty() {
                 self.parameters(ui, &model, &ids, rows);
                 self.level_head_rows(ui, &model, &ids);
+                self.grid_head_rows(ui, &model, &ids);
                 if let Subject::Element(id) = subject {
                     self.stair_turns(ui, &model, id);
                     self.stair_flights(ui, &model, id);
                     self.ramp_flights(ui, &model, id);
+                    self.member_segments(ui, &model, id);
+                    self.member_shape(ui, &model, id);
                     self.ties(ui, &model, id);
                 }
                 self.component_parameters(ui, &model, &ids);
@@ -4201,6 +4330,10 @@ impl BimApp {
                 self.planting_mix(ui, &model, &ids);
                 self.property_limits(ui, &model, &ids);
                 self.circuit_parameters(ui, &model, &ids);
+            }
+            if !self.selection.is_empty() && self.selection.iter().all(|id| model.can_revise_element(*id)) {
+                let hosts = self.selection.clone();
+                self.element_revisions(ui, &model, &hosts);
             }
         });
         if !ids.is_empty() {
@@ -4243,23 +4376,6 @@ impl BimApp {
                 self.underlay_properties(ui);
             }
             self.phasing_properties(ui);
-        }
-        if let Subject::Element(id) = subject {
-            match model.elements.get(id) {
-                Some(Element::Floor(_)) => self.floor_instance_composition_dialog(ui.ctx(), &model, id),
-                Some(Element::Ceiling(_)) => self.ceiling_instance_composition_dialog(ui.ctx(), &model, id),
-                _ => {}
-            }
-        }
-        if let Subject::Element(id) = subject
-            && matches!(model.elements.get(id), Some(Element::Wall(_)))
-        {
-            self.wall_instance_composition_dialog(ui.ctx(), &model, id);
-        }
-        if let Subject::Element(id) = subject
-            && matches!(model.elements.get(id), Some(Element::StructuralColumn(_) | Element::Beam(_)))
-        {
-            self.member_instance_composition_dialog(ui.ctx(), &model, id);
         }
         ui.add_space(8.0);
         ui.with_layout(Layout::right_to_left(Align::Min), apply);
@@ -4451,6 +4567,44 @@ impl BimApp {
         });
         if let Some((hand, facing)) = pick {
             self.run("flip", json!({"ids": ids, "hand": hand, "facing": facing}));
+        }
+    }
+
+    /// The element Override Instance Layers gives layers of its own: the one selected, if its kind has any; else why not.
+    pub(crate) fn instance_layers_subject(&self) -> Result<Id, String> {
+        let [id] = self.selection.as_slice() else {
+            return Err(t("Select one element to give it its own layers").to_string());
+        };
+        let m = &self.session.model;
+        match m.elements.get(*id) {
+            Some(Element::Floor(_) | Element::Ceiling(_)) => Ok(*id),
+            Some(Element::Wall(w)) if curtain_type(m, &w.type_name) => Err(t("A curtain wall has no layers").to_string()),
+            Some(Element::Wall(_)) => Ok(*id),
+            Some(e @ (Element::StructuralColumn(_) | Element::Beam(_))) => m.member_finish_refusal_at(*id, e).map_or(Ok(*id), Err),
+            _ => Err(t("Only a wall, a floor, a ceiling, a beam or a structural column takes layers of its own").to_string()),
+        }
+    }
+
+    /// Override Instance Layers' dialog on the element selected, over the window whether or not Properties is on screen.
+    pub(crate) fn instance_layers_window(&mut self, ctx: &Context) {
+        let model = Arc::clone(&self.session.model);
+        if let Some(id) = self.instance_layers_asked.take() {
+            match model.elements.get(id) {
+                Some(Element::Ceiling(_)) => self.open_ceiling_instance_composition(ctx, &model, id),
+                Some(Element::Floor(_)) => self.open_floor_instance_composition(ctx, &model, id),
+                Some(Element::Wall(_)) => self.open_wall_instance_composition(ctx, &model, id),
+                Some(_) => self.open_member_instance_composition(ctx, &model, id),
+                None => {}
+            }
+        }
+        let [id] = self.selection.as_slice() else { return };
+        let id = *id;
+        match model.elements.get(id) {
+            Some(Element::Ceiling(_)) => self.ceiling_instance_composition_dialog(ctx, &model, id),
+            Some(Element::Floor(_)) => self.floor_instance_composition_dialog(ctx, &model, id),
+            Some(Element::Wall(_)) => self.wall_instance_composition_dialog(ctx, &model, id),
+            Some(Element::StructuralColumn(_) | Element::Beam(_)) => self.member_instance_composition_dialog(ctx, &model, id),
+            _ => {}
         }
     }
 
@@ -4654,7 +4808,7 @@ impl BimApp {
                     // in the footer below.
                     ui.label(
                         RichText::new(tf(
-                            "{} is not a floor plan. Room Merge & Cut works in a floor plan: open the floor plan of the level whose rooms are to be finished. Nothing edited in this sitting is lost.",
+                            "{} is not a floor or ceiling plan. Room Merge & Cut works in a floor or ceiling plan: open the plan of the level whose rooms are to be finished. Nothing edited in this sitting is lost.",
                             &[&view_title],
                         ))
                         .strong()
@@ -4719,11 +4873,8 @@ impl BimApp {
                                             // Two areas, each named on the base the
                                             // project measures rooms by (Room Area
                                             // Computation): the room's, as its tag
-                                            // shows it, and the floor cell's named
-                                            // on that same base. The cell demarcated
-                                            // in the view is its geometry at the
-                                            // finished faces, cut and counted there
-                                            // on every measure.
+                                            // shows it, and the floor cell's, where
+                                            // the slab is cut on that same base.
                                             let measured = room.measured.as_ref().unwrap_or(region);
                                             let (area, unit) = model.area(measured.area().max(0.0));
                                             let area = format!("{area:.2} {unit}");
@@ -5196,7 +5347,7 @@ impl BimApp {
         // As Type Properties, it says how strong each material is while the project goes by priorities.
         let strong = model.material_priorities;
         // Modal, as Type Properties is: nothing outside it takes a click until it closes.
-        let modal = Modal::new(UiId::unique(("floor-instance-composition-window", id)), t("Instance Floor Composition"))
+        let modal = Modal::new(UiId::unique(("floor-instance-composition-window", id)), t("Instance Floor Layers"))
             .icon(Icon::Floor)
             .width(630.0 + if strong { typeprops::PRIORITY } else { 0.0 })
             .show(ctx, |ui| {
@@ -5272,7 +5423,7 @@ impl BimApp {
                     if regions.key.is_none() {
                         ui.label(
                             RichText::new(if is_custom {
-                                t("Instance-specific composition")
+                                t("Instance-specific layers")
                             } else {
                                 t("Inherited from Floor Type until applied")
                             })
@@ -5461,7 +5612,7 @@ impl BimApp {
                             }
                         }
                         if regions.key.is_none()
-                            && ui.button(t("Restore Floor Type composition")).clicked()
+                            && ui.button(t("Restore Floor Type layers")).clicked()
                             && composition_act_once(ui.ctx(), "floor-composition-acted", id)
                         {
                             // The type's build-up as the editor seeds it, implicit structure and all.
@@ -5599,7 +5750,7 @@ impl BimApp {
         // As Type Properties, it says how strong each material is while the project goes by priorities.
         let strong = model.material_priorities;
         // Modal, as Type Properties is: nothing outside it takes a click until it closes.
-        let modal = Modal::new(UiId::unique(("wall-instance-composition-window", id)), t("Instance Wall Composition"))
+        let modal = Modal::new(UiId::unique(("wall-instance-composition-window", id)), t("Instance Wall Layers"))
             .icon(Icon::Wall)
             .width(630.0 + if strong { typeprops::PRIORITY } else { 0.0 })
             .show(ctx, |ui| {
@@ -5658,7 +5809,7 @@ impl BimApp {
                     if regions.key.is_none() {
                         ui.label(
                             RichText::new(if is_custom {
-                                t("Instance-specific composition")
+                                t("Instance-specific layers")
                             } else {
                                 t("Inherited from Wall Type until applied")
                             })
@@ -5855,7 +6006,7 @@ impl BimApp {
                             layers.insert(at, Layer { function: Function::Finish, material, thickness: 10.0, ..Default::default() });
                         }
                         if regions.key.is_none()
-                            && ui.button(t("Restore Wall Type composition")).clicked()
+                            && ui.button(t("Restore Wall Type layers")).clicked()
                             && composition_act_once(ui.ctx(), "wall-composition-acted", id)
                         {
                             layers = if wall_type.layers.is_empty() {
@@ -5945,7 +6096,7 @@ impl BimApp {
 
     /// Opens a structural column's or a beam's finish editor, seeded from the side and phase
     /// the view stands in.
-    fn open_member_instance_composition(&mut self, ctx: &Context, model: &Model, id: Id) {
+    fn open_member_instance_composition(&mut self, _ctx: &Context, model: &Model, id: Id) {
         let Some(e) = model.elements.get(id) else { return };
         if model.member_finish_refusal_at(id, e).is_some() {
             return;
@@ -5959,64 +6110,56 @@ impl BimApp {
             .copied()
             .find(|side| !held.contains(side))
             .unwrap_or_else(|| model.member_sides(e).first().copied().unwrap_or(MemberSide::Left));
-        let layers = model.member_layers_at(e, Some(&phase), side).into_owned();
-        ctx.data_mut(|data| {
-            data.insert_temp(UiId::unique(("member-instance-composition-open", id)), true);
-            data.insert_temp(UiId::unique(("member-instance-composition-phase", id)), phase);
-            data.insert_temp(UiId::unique(("member-instance-composition-side", id)), side.word().to_string());
-            data.insert_temp(UiId::unique(("member-instance-composition-layers", id)), layers);
-            data.insert_temp(UiId::unique(("member-instance-composition-all", id)), false);
-        });
+        // Configuring the member's finishes across its phases and sides happens in this
+        // one sitting, from whichever view it stands in, in whatever order the designer
+        // visits them; Apply writes the phases edited.
+        let mut draft = bimcraft_core::member_finish::MemberCompositionDraft::over(model, e);
+        let layers = draft.enter(model.member_compositions(e), &model.phases, model.member_sides(e), &phase, side);
+        self.member_composition_dialog = Some(MemberCompositionDialog { id, phase, side, layers, all: false, draft });
     }
 
     /// A modal editor for one member's finish layers, in the floor editor's shape: phase and
     /// side first, then the side's stack from the structural face outward. A held face is
-    /// named and offered no finish; applying to every side skips the held ones.
+    /// named and offered no finish; applying to every side skips the held ones. The phases
+    /// and sides are configured in any order in one sitting and Apply writes the phases
+    /// edited, together.
     fn member_instance_composition_dialog(&mut self, ctx: &Context, model: &Model, id: Id) {
         let Some(e) = model.elements.get(id) else { return };
         let sides = model.member_sides(e);
         if sides.is_empty() || model.member_finish_refusal_at(id, e).is_some() {
             return;
         }
-        let open_key = UiId::unique(("member-instance-composition-open", id));
-        let phase_key = UiId::unique(("member-instance-composition-phase", id));
-        let side_key = UiId::unique(("member-instance-composition-side", id));
-        let layers_key = UiId::unique(("member-instance-composition-layers", id));
-        let all_key = UiId::unique(("member-instance-composition-all", id));
-        if !ctx.data(|data| data.get_temp::<bool>(open_key)).unwrap_or(false) {
-            return;
+        let Some(mut dialog) = self.member_composition_dialog.take().filter(|d| d.id == id) else { return };
+        if !model.phases.contains(&dialog.phase) || !sides.contains(&dialog.side) {
+            dialog.phase = model.phases.last().cloned().unwrap_or_default();
+            if !sides.contains(&dialog.side) {
+                dialog.side = sides[0];
+            }
+            dialog.layers = dialog.draft.enter(model.member_compositions(e), &model.phases, sides, &dialog.phase.clone(), dialog.side);
         }
-        let mut phase = ctx
-            .data(|data| data.get_temp::<String>(phase_key))
-            .filter(|p| model.phases.contains(p))
-            .or_else(|| model.phases.last().cloned())
-            .unwrap_or_default();
-        let mut side = ctx
-            .data(|data| data.get_temp::<String>(side_key))
-            .and_then(|word| MemberSide::parse(&word))
-            .filter(|side| sides.contains(side))
-            .unwrap_or(sides[0]);
-        let mut layers = ctx
-            .data(|data| data.get_temp::<Vec<Layer>>(layers_key))
-            .unwrap_or_else(|| model.member_layers_at(e, Some(&phase), side).into_owned());
-        let mut all = ctx.data(|data| data.get_temp::<bool>(all_key)).unwrap_or(false);
+        let mut phase = dialog.phase.clone();
+        let mut side = dialog.side;
+        let mut layers = dialog.layers.clone();
+        let mut all = dialog.all;
+        let mut draft = dialog.draft.clone();
         let held = model.member_held_sides(id, Some(&phase));
         let (type_name, title, icon) = match e {
-            Element::StructuralColumn(c) => (c.type_name.as_str(), t("Instance Column Composition"), Icon::Column),
-            Element::Beam(r) => (r.type_name.as_str(), t("Instance Beam Composition"), Icon::Beam),
+            Element::StructuralColumn(c) => (c.type_name.as_str(), t("Instance Column Layers"), Icon::Column),
+            Element::Beam(r) => (r.type_name.as_str(), t("Instance Beam Layers"), Icon::Beam),
             _ => return,
         };
         let side_label = member_side_label;
         let mut apply = false;
         let mut cancel = false;
         let mut clear_snapshot = false;
+        let mut changed_to: Option<(String, MemberSide)> = None;
         let strong = model.material_priorities;
         // Over the window undimmed, as a dialog whose choices show there: the side being
         // set is lit and named on the member behind it (`member_face_lit`).
         let modal = Modal::new(UiId::unique(("member-instance-composition-window", id)), title)
             .icon(icon)
             .over_the_window()
-            .width(560.0 + if strong { typeprops::PRIORITY } else { 0.0 })
+            .width(630.0 + if strong { typeprops::PRIORITY } else { 0.0 })
             .show(ctx, |ui| {
                 crate::popup::body(ui, |ui| {
                     ui.label(RichText::new(tf("Member ID: {}", &[&id.to_string()])).strong());
@@ -6033,7 +6176,7 @@ impl BimApp {
                                 }
                             });
                         if previous != phase {
-                            layers = model.member_layers_at(e, Some(&phase), side).into_owned();
+                            changed_to = Some((phase.clone(), side));
                         }
                     });
                     ui.horizontal(|ui| {
@@ -6045,11 +6188,22 @@ impl BimApp {
                                 side_label(candidate).to_string()
                             };
                             if ui.selectable_label(side == candidate, label).clicked() && side != candidate {
-                                side = candidate;
-                                layers = model.member_layers_at(e, Some(&phase), side).into_owned();
-                                }
+                                changed_to = Some((phase.clone(), candidate));
+                            }
                         }
                     });
+                    if let Some((next_phase, next_side)) = changed_to.clone() {
+                        // Whatever order the phases and sides are visited in: the place
+                        // left behind is held only where the designer changed it, and the
+                        // place entered is seeded afresh from the phases edited so far —
+                        // a finish marked demolished in an earlier one is not in this
+                        // list, and one marked new there is seeded with the mark off.
+                        draft.leave(sides, &phase, side, layers.clone(), all, &held);
+                        phase = next_phase;
+                        side = next_side;
+                        layers = draft.enter(model.member_compositions(e), &model.phases, sides, &phase.clone(), side);
+                    }
+                    let held = model.member_held_sides(id, Some(&phase));
                     if held.contains(&side) {
                         ui.label(
                             RichText::new(t(
@@ -6059,10 +6213,11 @@ impl BimApp {
                             .color(ui.visuals().error_fg_color),
                         );
                     }
-                    let is_custom = model.member_compositions(e).iter().any(|c| c.phase == phase);
+                    let is_custom = model.member_compositions(e).iter().any(|c| c.phase == phase)
+                        || draft.edited_at_or_before(&model.phases, &phase);
                     ui.label(
                         RichText::new(if is_custom {
-                            t("Instance-specific composition")
+                            t("Instance-specific layers")
                         } else {
                             t("Inherited from an earlier phase until applied")
                         })
@@ -6084,7 +6239,7 @@ impl BimApp {
                     let last = layers.len().saturating_sub(1);
                     ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                         egui::Grid::new(("member-instance-layers", id))
-                            .num_columns(if strong { 6 } else { 5 })
+                            .num_columns(if strong { 7 } else { 6 })
                             .striped(true)
                             .spacing(vec2(8.0, 4.0))
                             .show(ui, |ui| {
@@ -6094,6 +6249,7 @@ impl BimApp {
                                     ui.label(RichText::new(t("Priority")).color(pal().muted));
                                 }
                                 let thickness = ui.label(RichText::new(t("Thickness (mm)")).color(pal().muted));
+                                ui.label(RichText::new(t("New")).color(pal().muted));
                                 ui.label(RichText::new(t("Demolish")).color(pal().muted));
                                 ui.label("");
                                 ui.end_row();
@@ -6130,10 +6286,24 @@ impl BimApp {
                                         typeprops::priority_label(ui, model, &layer.material, bimcraft_core::priority::UNSET);
                                     }
                                     ui.add_sized(
-                                        [70.0, 20.0],
+                                        [70.0, ui.spacing().interact_size.y],
                                         egui::DragValue::new(&mut layer.thickness).speed(0.5).range(0.0..=5000.0),
                                     )
                                     .labelled_by(thickness.id);
+                                    // New work beside work coming down: a finish laid in
+                                    // this phase is new here without the mark where none
+                                    // like it stood before; the mark is the designer's
+                                    // word where the build-up cannot tell.
+                                    let new = if layer.new {
+                                        RichText::new(t("New")).color(ui.visuals().error_fg_color).strong()
+                                    } else {
+                                        RichText::new(t("New")).color(pal().muted)
+                                    };
+                                    ui.push_id(("member-instance-new", id, index), |ui| ui.checkbox(&mut layer.new, new))
+                                        .inner
+                                        .on_hover_text(t(
+                                            "New in this phase: shown in red here, existing work from the next phase. A finish laid where none like it stood is new without the mark",
+                                        ));
                                     let demolish = if layer.demolished {
                                         RichText::new(t("Demolish")).color(ui.visuals().error_fg_color).strong()
                                     } else {
@@ -6194,29 +6364,103 @@ impl BimApp {
                 crate::popup::footer(ui, |ui| {
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                         cancel = ui.button(t("Cancel")).clicked();
-                        apply = ui.add(crate::popup::primary(t("Apply to this phase"))).clicked();
+                        apply = ui.add(crate::popup::primary(t("Apply"))).clicked();
                     });
                 });
             });
         if modal.should_close() {
             cancel = true;
         }
-        let mut done = cancel;
+        let held = model.member_held_sides(id, Some(&phase));
         if clear_snapshot && !phase.is_empty() {
-            done = self.run("member_composition", json!({"id": id, "phase": phase, "clear": true})).is_some();
-        } else if apply && !phase.is_empty() {
-            let params = if all {
-                let sides: serde_json::Map<String, Value> = sides
-                    .iter()
-                    .filter(|candidate| !held.contains(candidate))
-                    .map(|candidate| (candidate.word().to_string(), json!(layers)))
-                    .collect();
-                json!({"id": id, "phase": phase, "sides": sides})
-            } else {
-                json!({"id": id, "phase": phase, "side": side.word(), "layers": layers})
-            };
-            done = self.run("member_composition", params).is_some();
+            // Held in the sitting like any edit, and the phase seeded afresh without
+            // its snapshot: Apply writes the removal with the other phases edited.
+            draft.clear(&phase);
+            layers = draft.enter(model.member_compositions(e), &model.phases, sides, &phase.clone(), side);
         }
+        if apply && !phase.is_empty() {
+            // Every phase edited in this sitting, in phase order: the finish
+            // demolished in Demolition and the one added in New Construction land
+            // together, in whatever order they were configured. A phase merely
+            // looked at is never written; nothing edited, the place shown is
+            // applied as before.
+            draft.leave(sides, &phase, side, layers.clone(), all, &held);
+            let mut edited = draft.edited_in_phase_order(&model.phases);
+            if edited.is_empty() {
+                let sides_map: serde_json::Map<String, Value> = if all {
+                    sides
+                        .iter()
+                        .filter(|candidate| !held.contains(candidate))
+                        .map(|candidate| (candidate.word().to_string(), json!(layers)))
+                        .collect()
+                } else {
+                    [(side.word().to_string(), json!(layers))].into_iter().collect()
+                };
+                edited.push((
+                    phase.clone(),
+                    Some(bimcraft_core::model::MemberComposition {
+                        phase: phase.clone(),
+                        sides: sides_map
+                            .into_iter()
+                            .filter_map(|(word, value)| {
+                                MemberSide::parse(&word).map(|side| bimcraft_core::model::SideComposition {
+                                    side,
+                                    layers: serde_json::from_value(value).unwrap_or_default(),
+                                })
+                            })
+                            .collect(),
+                    }),
+                ));
+            }
+            // A phase may be refused — a finish on a face held there, say — and the
+            // phases before it must not land first, leaving the sitting half applied
+            // and its draft lost: every edited phase is checked before the first is
+            // written, and a refusal keeps the dialog open.
+            let refusal = edited.iter().find_map(|(phase, composition)| {
+                let composition = composition.as_ref()?;
+                let held = model.member_held_sides(id, Some(phase));
+                composition.sides.iter().find(|s| !s.layers.is_empty() && held.contains(&s.side)).map(|s| {
+                    format!(
+                        "the {} side is held against a wall or a floor in phase `{phase}` and takes no finish there; \
+                             demolish what holds it and set the finish in the phase the face stands free",
+                        s.side.word()
+                    )
+                })
+            });
+            if let Some(why) = refusal {
+                self.status = Status { text: why, error: true, folders: Vec::new() };
+                // Back into the place shown, its edit held and its seed restored, so
+                // the sitting goes on from where it was refused.
+                layers = draft.enter(model.member_compositions(e), &model.phases, sides, &phase.clone(), side);
+                apply = false;
+            } else {
+                for (phase, composition) in &edited {
+                    match composition {
+                        Some(composition) => {
+                            // Every side is written, empty ones as empty: a side the
+                            // sitting cleared must not keep what stands there.
+                            let sides_map: serde_json::Map<String, Value> = sides
+                                .iter()
+                                .map(|side| {
+                                    let layers = composition
+                                        .sides
+                                        .iter()
+                                        .find(|s| s.side == *side)
+                                        .map(|s| json!(s.layers))
+                                        .unwrap_or_else(|| json!([]));
+                                    (side.word().to_string(), layers)
+                                })
+                                .collect();
+                            self.run("member_composition", json!({"id": id, "phase": phase, "sides": sides_map}));
+                        }
+                        None => {
+                            self.run("member_composition", json!({"id": id, "phase": phase, "clear": true}));
+                        }
+                    }
+                }
+            }
+        }
+        let done = cancel || apply;
         // The side being set is lit in the view until the dialog closes; a change of side
         // or phase asks for the frame that shows it where the view was drawn first.
         let lit = (!done).then(|| (id, side, phase.clone()));
@@ -6224,18 +6468,19 @@ impl BimApp {
             self.member_face_lit = lit;
             ctx.request_repaint();
         }
-        ctx.data_mut(|data| {
-            data.insert_temp(open_key, !done);
-            if !done {
-                data.insert_temp(phase_key, phase);
-                data.insert_temp(side_key, side.word().to_string());
-                data.insert_temp(layers_key, layers);
-                data.insert_temp(all_key, all);
-            }
-        });
+        if !done {
+            dialog.phase = phase;
+            dialog.side = side;
+            dialog.layers = layers;
+            dialog.all = all;
+            dialog.draft = draft;
+            self.member_composition_dialog = Some(dialog);
+        }
     }
 
-    /// Opens the instance-scoped composition dialog, seeded from the effective build-up at the active phase.
+    /// The slope of the floors the palette shows: a short section of the slab at its angle from its slope arrow's tail, the
+    /// angle written on it, and steps that set it through `modify`, as the Slope field does; one that falls keeps falling. A
+    /// floor with no slope arrow is flat until one is drawn, which the Slope Arrow tool does.
     fn open_ceiling_instance_composition(&mut self, _ctx: &Context, model: &Model, id: Id) {
         let Some(Element::Ceiling(ceiling)) = model.elements.get(id) else { return };
         let Some(ceiling_type) = model.types.ceiling.get(&ceiling.type_name) else { return };
@@ -6286,7 +6531,7 @@ impl BimApp {
         // As Type Properties, it says how strong each material is while the project goes by priorities.
         let strong = model.material_priorities;
         // Modal, as Type Properties is: nothing outside it takes a click until it closes.
-        let modal = Modal::new(UiId::unique(("ceiling-instance-composition-window", id)), t("Instance Ceiling Composition"))
+        let modal = Modal::new(UiId::unique(("ceiling-instance-composition-window", id)), t("Instance Ceiling Layers"))
             .icon(Icon::Ceiling)
             .width(630.0 + if strong { typeprops::PRIORITY } else { 0.0 })
             .show(ctx, |ui| {
@@ -6360,7 +6605,7 @@ impl BimApp {
                     if regions.key.is_none() {
                         ui.label(
                             RichText::new(if is_custom {
-                                t("Instance-specific composition")
+                                t("Instance-specific layers")
                             } else {
                                 t("Inherited from Ceiling Type until applied")
                             })
@@ -6548,7 +6793,7 @@ impl BimApp {
                                 layers.push(Layer { function: Function::Finish, material, thickness: 10.0, ..Default::default() });
                             }
                         }
-                        if regions.key.is_none() && ui.button(t("Restore Ceiling Type composition")).clicked() {
+                        if regions.key.is_none() && ui.button(t("Restore Ceiling Type layers")).clicked() {
                             // The type's build-up as the editor seeds it, implicit structure and all.
                             layers = if ceiling_type.layers.is_empty() {
                                 vec![Layer {
@@ -6955,7 +7200,7 @@ impl BimApp {
                 ("component", Tool::Fixture(key)) => crate::mep::kinds(key).contains(&x.category),
                 ("component", _) => {
                     use bimcraft_core::family::Category;
-                    !x.category.hosted() && !x.is_profile() && !matches!(x.category, Category::Baluster | Category::Column)
+                    !x.category.hosted() && !x.is_profile() && !x.is_truss() && !matches!(x.category, Category::Baluster | Category::Column)
                 }
                 ("annotation", _) => title_block && x.is_title_block(),
                 _ => hosted == Some(x.category),
@@ -7413,8 +7658,9 @@ impl BimApp {
                         && id_of(&first["view"])
                             .is_some_and(|v| matches!(model.elements.get(v), Some(Element::Sheet(_) | Element::DraftingView(_))));
                     let label = if on_paper { msg!("Draw in Front of Lines") } else { label };
-                    // A sub-division's offset is its own, and so is what a hedge or a planting area stands over its ground.
-                    let own_offset = matches!(first["category"].as_str(), Some("toposolid" | "hedge" | "plantingarea"));
+                    // A sub-division's offset is its own, and so is what a hedge or a planting area stands over its ground, and
+                    // a framing system under its floor.
+                    let own_offset = matches!(first["category"].as_str(), Some("toposolid" | "hedge" | "plantingarea" | "framingsystem"));
                     let kind = match kind {
                         // A sheet's Revision is its last revision's number, and typed only for a sheet that has none.
                         Text if key == "revision"
@@ -7496,7 +7742,8 @@ impl BimApp {
                         Values if v["kind"] == "angular" => {
                             ui.label(RichText::new(shown(Angle, val, &f)).color(pal().muted));
                         }
-                        LengthShown | AreaShown | Mm2Shown | VolumeShown | Mm3Shown | Weight | Ratio | MetresShown | Values => {
+                        LengthShown | AreaShown | Mm2Shown | VolumeShown | Mm3Shown | PowerShown | AirflowShown | Weight | Ratio
+                        | MetresShown | Values => {
                             ui.label(RichText::new(shown(kind, val, &f)).color(pal().muted));
                         }
                         LevelName => {
@@ -7713,6 +7960,14 @@ impl BimApp {
                                 change = Some((key, Ok(if k.is_empty() { Value::Null } else { json!(k) })));
                             }
                         }
+                        BeamType => {
+                            let by_type = t("By Type").to_string();
+                            let options: Vec<String> =
+                                std::iter::once(by_type.clone()).chain(model.type_names("beam").into_iter().map(String::from)).collect();
+                            if let Some(n) = combo(ui, (id, key), name.id, val.as_str().unwrap_or_default(), &options) {
+                                change = Some((key, Ok(if n == by_type { Value::Null } else { json!(n) })));
+                            }
+                        }
                         PlantType => {
                             let types = self.plant_types();
                             let of = |f: &str, ty: &str| (v["family"].as_str(), val.as_str()) == (Some(f), Some(ty));
@@ -7826,11 +8081,12 @@ impl BimApp {
                             }
                         }
                         Text | Number | Angle | Slope | Length | LengthIf | Point | PaperPoint | Paper | PaperOr(_) | Outline | Height
-                        | Limit(_) | NumberOr(_) | CloudArc => {
+                        | Limit(_) | NumberOr(_) | CloudArc | Bearing => {
                             // Blank across a selection may be values that differ, not nothing.
                             let paper_arc = crate::revisions::paper_arc(model);
                             let hint = match kind {
                                 Limit(hint) | NumberOr(hint) | PaperOr(hint) if ids.len() == 1 => t(hint),
+                                Bearing if ids.len() == 1 => t("By Type"),
                                 CloudArc if ids.len() == 1 => paper_arc.as_str(),
                                 _ => "",
                             };
@@ -7958,7 +8214,9 @@ impl BimApp {
                     }
                     (key, _) => (key, val),
                 };
-                let mut p = nested(key, val);
+                // What a framing system lays shows whether it is its type's or its own; set here, it is its own.
+                let own = key.strip_prefix("beams.").map(|k| format!("rule.{k}"));
+                let mut p = nested(own.as_deref().unwrap_or(key), val);
                 if let Some((k, v)) = also {
                     p[k] = v;
                 }
@@ -8613,6 +8871,8 @@ impl BimApp {
                 Holds::Length => Length,
                 Holds::Area => Mm2Shown,
                 Holds::Volume => Mm3Shown,
+                Holds::Power => PowerShown,
+                Holds::Airflow => AirflowShown,
                 Holds::Angle => Angle,
                 _ => Number,
             };
@@ -8676,7 +8936,14 @@ impl BimApp {
                         change = Some((p.name.clone(), Ok(json!(m))));
                     }
                 }
-                Holds::Length | Holds::Number | Holds::Angle | Holds::Integer | Holds::Area | Holds::Volume => {
+                Holds::Length
+                | Holds::Number
+                | Holds::Angle
+                | Holds::Integer
+                | Holds::Area
+                | Holds::Volume
+                | Holds::Power
+                | Holds::Airflow => {
                     if let Some(typed) = self.field(ui, id, &p.name, shown(kind, &val, fmt), name.id, "") {
                         change = Some((p.name.clone(), parse(kind, &typed, fmt.units)));
                     }
@@ -9199,9 +9466,10 @@ impl BimApp {
         }
     }
 
-    /// A viewport title's position: Title Offset X/Y (`title_offset`, paper mm from the title's base place: +x right,
-    /// +y up), the viewport instance's own so each viewport can place its title where its sheet needs it. Every other title
-    /// setting is its viewport type's and is edited in Viewport Type Properties (Edit Type).
+    /// A viewport's own part of its title: Detail Number (`detail_number`, its view's number on the sheet, blank for none; one
+    /// viewport at a time, since no two there share one) and Title Offset X/Y (`title_offset`, paper mm from the title's base
+    /// place: +x right, +y up), so each viewport can place its title where its sheet needs it. Every other title setting is its
+    /// viewport type's and is edited in Viewport Type Properties (Edit Type).
     fn viewport_title_offset_properties(&mut self, ui: &mut Ui, model: &Model, ids: &[Id]) {
         let mut vps: Vec<&bimcraft_core::model::Viewport> = Vec::with_capacity(ids.len());
         for &id in ids {
@@ -9221,14 +9489,29 @@ impl BimApp {
         if !open {
             return;
         }
-        let mut change: Option<Value> = None;
+        let mut change: Option<(&str, Value)> = None;
         let mut field_error: Option<String> = None;
         grid(ui, ("viewport-title-offset", ids[0]), |ui| {
+            if let ([id], [vp]) = (ids, vps.as_slice()) {
+                let number = vp.detail_number.map(|n| n.to_string()).unwrap_or_default();
+                let l = ui.label(t("Detail Number"));
+                if let Some(typed) = self.field(ui, *id, "detail_number", number, l.id, "") {
+                    match typed.trim() {
+                        "" => change = Some(("detail_number", Value::Null)),
+                        n => match n.parse::<u64>() {
+                            Ok(n) => change = Some(("detail_number", json!(n))),
+                            Err(_) => field_error = Some(tf("`{}` is not a number", &[n])),
+                        },
+                    }
+                }
+                ui.end_row();
+            }
+
             let xc = if same_offset { format!("{x}") } else { String::new() };
             let l = ui.label(t("Title Offset X"));
             if let Some(typed) = self.field(ui, ids[0], "title_offset_x", xc, l.id, "mm") {
                 match typed.trim().parse::<f64>() {
-                    Ok(v) if v.is_finite() => change = Some(json!([v, y])),
+                    Ok(v) if v.is_finite() => change = Some(("title_offset", json!([v, y]))),
                     _ => field_error = Some(tf("`{}` is not a number", &[typed.trim()])),
                 }
             }
@@ -9238,7 +9521,7 @@ impl BimApp {
             let l = ui.label(t("Title Offset Y"));
             if let Some(typed) = self.field(ui, ids[0], "title_offset_y", yc, l.id, "mm") {
                 match typed.trim().parse::<f64>() {
-                    Ok(v) if v.is_finite() => change = Some(json!([x, v])),
+                    Ok(v) if v.is_finite() => change = Some(("title_offset", json!([x, v]))),
                     _ => field_error = Some(tf("`{}` is not a number", &[typed.trim()])),
                 }
             }
@@ -9246,8 +9529,8 @@ impl BimApp {
         });
         if let Some(e) = field_error {
             self.status = Status { text: e, error: true, folders: Vec::new() };
-        } else if let Some(val) = change {
-            self.run("modify", json!({"ids": ids, "title_offset": val}));
+        } else if let Some((field, val)) = change {
+            self.run("modify", json!({"ids": ids, field: val}));
         }
     }
 
@@ -9374,14 +9657,16 @@ impl BimApp {
         let mut edit_pattern = false;
         // A wall type's framing type, opened from beside its Framing: that type's dialog in place of this one.
         let mut edit_framing_type: Option<String> = None;
-        // A framing type's dialog is wider: its picture stands beside the list.
-        let side = if d.framing.is_some() { FRAMING_PICTURE + 16.0 } else { 0.0 };
+        // A framing type's dialog, and a Framing System type's, are wider: a picture stands beside the list.
+        let side = if d.framing.is_some() || d.system.is_some() { FRAMING_PICTURE + 16.0 } else { 0.0 };
         // With priorities on, a type of layers says how strong each one's material is, in a column of its own.
         let layered = LAYERED.contains(&d.category) && d.curtain.is_none();
         let strong = Some(&*model).filter(|m| m.material_priorities);
         let column = if layered && strong.is_some() { typeprops::PRIORITY } else { 0.0 };
         // A type of layers has them drawn to scale beside their table, and is wider by that.
         let column = column + if layered { typeprops::SECTION } else { 0.0 };
+        // A column stands beside its type's parameters.
+        let column = column + if d.member.as_ref().is_some_and(|m| m.upright()) { crate::membertype::BESIDE } else { 0.0 };
         let title = match d.category {
             "framingsystem" => t("Framing System Type"),
             "framing" if d.back.is_some() => t("Framing Rule"),
@@ -9414,13 +9699,13 @@ impl BimApp {
                     (d.shape.is_some(), msg!("Materials and Finishes")),
                     (d.room.is_some(), ROOM_FINISHES),
                     (d.room.is_some(), GRAPHICS),
-                    (d.framing.is_some(), "Sections"),
                     (d.railing.is_some(), GRAPHICS),
                 ];
                 let part = d.curtain_part();
-                let framing = d.framing.as_ref().map_or(&[][..], |_| &FRAMING_GROUPS[..]);
+                let truss = d.truss.as_ref().map_or(&[][..], |_| &crate::truss_ui::GROUPS[..]);
+                let framing = d.framing.as_ref().map_or(&[][..], |f| framing_groups(f.on));
                 for g in
-                    d.fields.iter().map(|f| f.0).chain(extra.iter().filter(|(on, _)| *on).map(|(_, g)| *g)).chain(framing.iter().copied())
+                    d.fields.iter().map(|f| f.0).chain(extra.iter().filter(|(on, _)| *on).map(|(_, g)| *g)).chain(framing.iter().copied()).chain(truss.iter().copied())
                 {
                     if !groups.contains(&g) {
                         groups.push(g);
@@ -9454,8 +9739,16 @@ impl BimApp {
                     }
                 };
                 ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
+                let stands = d.member.as_ref().is_some_and(|m| m.drawn_beside());
+                let left = ui.cursor().min;
+                if stands {
+                    ui.add_space(crate::membertype::BESIDE);
+                }
+                let laid = ui.vertical(|ui| {
                 ui.set_width((ui.available_width() - side).max(200.0));
+                if let Some(f) = &mut d.framing {
+                    f.tabs(ui);
+                }
                 typeprops::table(ui, "type", below, |tb| {
                     // The rows the member picked in a framing type's picture is built by, lit.
                     if let Some(f) = &d.framing {
@@ -9464,6 +9757,13 @@ impl BimApp {
                     // A stair type lays out its own table: the model, then the graphics.
                     if let Some(stair) = &mut d.stair {
                         stair.show(tb, &model, &mut d.fields);
+                        return;
+                    }
+                    // A column's or a beam's: its kind first, then its segments drawn and typed.
+                    if let Some(member) = &mut d.member {
+                        member.show(tb, &model, strong.is_some());
+                        let f = Format::of(&model, d.show_units);
+                        type_value_rows(tb, &mut d.project, &model, &f);
                         return;
                     }
                     // A pipe's, a duct's, a tray's or a conduit's type: its segments and fittings, Revit's Routing Preferences.
@@ -9575,6 +9875,9 @@ impl BimApp {
                         if let Some(room) = &mut d.room {
                             room.rows(tb, g, &model);
                         }
+                        if let Some(truss) = &mut d.truss {
+                            truss.rows(tb, g, &model, &materials);
+                        }
                         if g == "Construction"
                             && let Some(profile) = &mut d.fascia_profile
                             && let Some(profiles) = &profiles
@@ -9617,7 +9920,7 @@ impl BimApp {
                             framing.rows(tb, g, &materials, model.units);
                         }
                         if let Some(system) = &mut d.system {
-                            system.rows(tb, g, &model, &materials);
+                            system.rows(tb, g, &model);
                         }
                         // A wall's, floor's or roof's framing: every element of the type framed with the type picked, in the
                         // layer marked Framed (a wall's must be marked; a floor's and a roof's fall back to the thickest).
@@ -9677,6 +9980,9 @@ impl BimApp {
                     if let Some(ramp) = &mut d.ramp {
                         ramp.show(tb, &model);
                     }
+                    if let Some(creeper) = &mut d.creeper {
+                        creeper.show(tb, &model, &materials);
+                    }
                     // A sheet type's title block, and so its sheets' paper.
                     if let Some((now, _)) = &mut d.title_block {
                         tb.group("Graphics");
@@ -9694,14 +10000,24 @@ impl BimApp {
                     type_value_rows(tb, &mut d.project, &model, &f);
                 });
                 });
+                if stands && let Some(member) = &mut d.member {
+                    let rect = Rect::from_min_max(left, pos2(left.x + crate::membertype::BESIDE - 12.0, laid.response.rect.bottom()));
+                    member.beside(ui, &model, rect);
+                }
                 if let Some(f) = &mut d.framing {
                     f.seek = false;
                     let now = f.current(model.units);
                     ui.vertical(|ui| {
                         ui.set_width(FRAMING_PICTURE);
-                        if crate::framing_diagram::show(ui, FRAMING_PICTURE, &now, &mut f.part) {
+                        if crate::framing_diagram::show(ui, FRAMING_PICTURE, &now, f.on, &mut f.part) {
                             f.seek = true;
                         }
+                    });
+                }
+                if let Some(system) = &d.system {
+                    ui.vertical(|ui| {
+                        ui.set_width(FRAMING_PICTURE);
+                        system.picture(ui, FRAMING_PICTURE, &model);
                     });
                 }
                 });
@@ -9753,7 +10069,9 @@ impl BimApp {
                     let from = type_json(&types, d.category, &d.name);
                     // A structural duplicate carries its section, including a catalogue designation
                     // only while the dimensions still match. The command validates resized plates.
-                    if let Some(profile) = from["profile"].as_object() {
+                    if d.member.is_none()
+                        && let Some(profile) = from["profile"].as_object()
+                    {
                         let same_size = ["width", "depth"].iter().all(|key| p[*key] == from[*key]);
                         if same_size && let Some(name) = profile.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()) {
                             p["profile"] = json!(name);
@@ -9765,7 +10083,7 @@ impl BimApp {
                             }
                         }
                     }
-                    if d.shape.is_none() && d.framing.is_none() {
+                    if d.shape.is_none() && d.framing.is_none() && d.member.is_none() && d.creeper.is_none() {
                         for key in ["round", "material"] {
                             if !from[key].is_null() {
                                 p[key] = from[key].clone();
@@ -9786,6 +10104,9 @@ impl BimApp {
                 d.show(&self.session.model, new);
             }
         }
+        // Edit Family beside a truss type's family: the type saved as it is, then the family's document.
+        let edit_family = d.truss.as_mut().and_then(crate::truss_ui::TrussRows::take_edit);
+        ok |= edit_family.is_some();
         if (apply || ok) && d.name.trim().is_empty() {
             d.error = Some(t("A type needs a name").into());
             ok = false;
@@ -9825,15 +10146,24 @@ impl BimApp {
                 }
             }
         }
-        // A framing type opened from a wall type's Framing: OK frames that wall type with the type shown (a copy made here too).
+        // A framing type opened from a wall, floor or roof type's Framing: OK frames that type with the one shown (a copy made
+        // here too).
         if ok
             && d.category == "framing"
-            && let Some(wt) = d.framing_for.clone()
-            && self.session.model.types.wall.get(&wt).and_then(|t| t.framing.as_deref()) != Some(d.name.as_str())
+            && let Some((category, name)) = d.framing_for.clone()
         {
-            self.run("type", json!({"category": "wall", "name": wt, "framing": d.name}));
+            let types = &self.session.model.types;
+            let now = match category {
+                "floor" => types.floor.get(&name).and_then(|t| t.framing.as_deref()),
+                "roof" => types.roof.get(&name).and_then(|t| t.framing.as_deref()),
+                _ => types.wall.get(&name).and_then(|t| t.framing.as_deref()),
+            };
+            if now != Some(d.name.as_str()) {
+                self.run("type", json!({"category": category, "name": name, "framing": d.name}));
+            }
         }
-        if ok {
+        // One opened over a Framing System type is that type's, not what is placed next.
+        if ok && d.back.is_none() {
             // The walls a framing type was opened from are framed by it; other elements are of their type.
             let key = if d.category == "framing" { "framing" } else { "type" };
             if d.elements.is_empty() {
@@ -9850,50 +10180,80 @@ impl BimApp {
                 false
             }
         });
-        // A Framing System type's Framing Rule: open it over this type, or make or delete one first.
-        if let Some(system) = &mut d.system {
-            let mut open = None;
-            if system.new_framing {
-                let mut name = "Framing Rule".to_string();
-                let mut n = 2;
-                while self.session.model.types.framing.contains_key(&name) {
-                    name = format!("Framing Rule {n}");
-                    n += 1;
+        // What a button of a Framing System type's rows asked for: the beam type or the Framing Rule it names opened over it, a
+        // rule made first, or one deleted.
+        if let Some(system) = &mut d.system
+            && let Some(ask) = system.asked()
+        {
+            let open = match ask {
+                Ask::EditBeamType => Some(("beam", system.beam_type().to_string())),
+                Ask::EditRule => Some(("framing", system.framing_type().to_string())),
+                Ask::NewRule => {
+                    let mut name = "Framing Rule".to_string();
+                    let mut n = 2;
+                    while self.session.model.types.framing.contains_key(&name) {
+                        name = format!("Framing Rule {n}");
+                        n += 1;
+                    }
+                    let made = self.run("type", json!({"category": "framing", "name": name})).is_some();
+                    if made {
+                        system.picked("framing", name.clone());
+                    }
+                    made.then_some(("framing", name))
                 }
-                self.run("type", json!({"category": "framing", "name": name}));
-                system.framing_type = name.clone();
-                system.new_framing = false;
-                open = Some(name);
-            } else if system.edit_framing && !system.framing_type.is_empty() {
-                open = Some(system.framing_type.clone());
-                system.edit_framing = false;
-            }
-            if system.delete_framing && !system.framing_type.is_empty() {
-                let name = system.framing_type.clone();
-                self.run("delete_type", json!({"category": "framing", "type": name}));
-                system.framing_type.clear();
-                system.delete_framing = false;
-                self.type_dialog = Some(d);
-                return;
-            }
-            if let Some(name) = open {
-                let mut rule = TypeDialog::new(&self.session.model, "framing", name, Vec::new(), self.show_units);
-                rule.back = Some(Box::new(d));
-                self.type_dialog = Some(rule);
-                return;
-            }
+                Ask::DeleteRule => {
+                    if self.run("delete_type", json!({"category": "framing", "type": system.framing_type()})).is_some() {
+                        system.picked("framing", String::new());
+                    }
+                    None
+                }
+            };
+            self.type_dialog = Some(match open {
+                Some((category, name)) => {
+                    let m = &self.session.model;
+                    let mut over = TypeDialog::new(m, category, name, Vec::new(), self.show_units);
+                    // A rule opened from here shows what the systems of this type frame.
+                    if let Some(f) = &mut over.framing {
+                        let of = m.elements.values().find_map(|e| match e {
+                            Element::FramingSystem(sys) if sys.type_name == d.name => Some(On::of_system(m, sys)),
+                            _ => None,
+                        });
+                        let of = of.or_else(|| m.types.framing_system.get(&d.name).map(|t| On::of_kind(t.kind)));
+                        f.on = of.unwrap_or(On::Contours);
+                    }
+                    over.back = Some(Box::new(d));
+                    over
+                }
+                None => d,
+            });
+            return;
         }
         if let Some(name) = edit_framing_type {
             let mut framing = TypeDialog::new(&self.session.model, "framing", name, Vec::new(), self.show_units);
-            framing.framing_for = Some(d.name.clone());
+            if let Some(f) = &mut framing.framing {
+                f.on = match d.category {
+                    "floor" => On::Floors,
+                    "roof" => On::Roofs,
+                    _ => On::Walls,
+                };
+            }
+            framing.framing_for = Some((d.category, d.name.clone()));
             self.type_dialog = Some(framing);
         } else if ok || cancel || r.should_close() {
-            // A Framing Rule opened from its Framing System type returns to that type when it closes.
+            // A beam type or a Framing Rule opened from its Framing System type returns to that type, as it was left, when it
+            // closes; with OK, or renamed there, it is the one picked in it.
             if let Some(back) = d.back.take() {
                 let mut back = *back;
-                let name = back.name.clone();
-                back.show(&Arc::clone(&self.session.model), name);
+                if let Some(system) = &mut back.system {
+                    let was = if d.category == "beam" { system.beam_type() } else { system.framing_type() };
+                    if ok || !self.session.model.type_names(d.category).contains(&was) {
+                        system.picked(d.category, d.name.clone());
+                    }
+                }
                 self.type_dialog = Some(back);
+            }
+            if ok && let Some(name) = edit_family {
+                self.edit_family(&name);
             }
         } else {
             self.type_dialog = Some(d);
@@ -9967,7 +10327,7 @@ fn layer_editor(
         let height = ui.spacing().interact_size.y;
         let gap = 6.0;
         let pad = 7.0;
-        let grip = 14.0;
+        let grip = crate::row_grips::GRIP;
         let measure = |s: &str| typeprops::text_width(ui, s);
         let check = |s: &str| measure(s) + ui.spacing().icon_width + ui.spacing().icon_spacing + gap;
         let mut tools = height + gap;
@@ -10001,20 +10361,10 @@ fn layer_editor(
             })
             .inner;
         // Which side the first layer faces, and under the last the other: a warm strip and a cool one.
-        let dark = ui.visuals().dark_mode;
-        let strip = |ui: &mut Ui, text: &str, colour: egui::Color32| {
-            Frame::new().fill(pal().bar).corner_radius(2.0).inner_margin(Margin::symmetric(6, 1)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new(text).small().strong().color(colour));
-            });
-        };
-        let warm = if dark { egui::Color32::from_rgb(0xe0, 0xb2, 0x5a) } else { egui::Color32::from_rgb(0x85, 0x55, 0x00) };
-        let cool = if dark { egui::Color32::from_rgb(0x7f, 0xb7, 0xa4) } else { egui::Color32::from_rgb(0x1c, 0x6a, 0x54) };
-        strip(ui, t(near_side), warm);
+        let (warm, cool) = crate::row_grips::side_colours(ui);
+        crate::row_grips::side(ui, t(near_side), warm);
         let last = layers.len().saturating_sub(1);
-        let mut rows: Vec<Rect> = Vec::with_capacity(layers.len());
-        let mut dragged: Option<(usize, bool)> = None;
-        let mut grips: Vec<(Rect, bool)> = Vec::with_capacity(layers.len());
+        let mut rows = crate::row_grips::Rows::default();
         for (k, (f, mat, typed, var, holds, original, _)) in layers.iter_mut().enumerate() {
             let mut controls = |ui: &mut Ui, structure: bool, holds: &mut bool| {
                 if variable
@@ -10038,7 +10388,7 @@ fn layer_editor(
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if layer_delete(ui, last > 0) {
+                    if row_delete(ui, last > 0, t("Take this layer away")) {
                         gone = Some(k);
                     }
                 });
@@ -10046,18 +10396,12 @@ fn layer_editor(
             // A ground follows the entire layer, including its actions when they need a second line.
             let top = ui.cursor().top();
             let ground = ui.painter().add(Shape::Noop);
+            let mut handle = None;
             ui.horizontal(|ui| {
                 ui.spacing_mut().button_padding.x = pad;
                 // Its handle, a strip down its left edge with six dots: dragged, the layer goes where it is let go. A core
                 // layer's is the accent's, the mark of the core.
-                let (handle, r) = ui.allocate_exact_size(vec2(grip, height), Sense::drag());
-                r.widget_info(|| WidgetInfo::labeled(Role::Button, true, t("Drag to Reorder")));
-                let r = r.on_hover_cursor(egui::CursorIcon::Grab).on_hover_text(t("Drag to move this layer"));
-                if r.dragged() || r.drag_stopped() {
-                    dragged = Some((k, r.drag_stopped()));
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                }
-                grips.push((Rect::from_center_size(handle.center(), vec2(12.0, height + 2.0)), r.hovered() || r.dragged()));
+                handle = Some(rows.grip(ui, height, t("Drag to move this layer")));
                 ui.allocate_ui(vec2(function, height), |ui| {
                     let shown = t(function_name(*f));
                     let c =
@@ -10127,71 +10471,17 @@ fn layer_editor(
                 (false, true) => Some(pal().accent.gamma_multiply(0.14)),
                 (false, false) => None,
             };
-            let mut shapes = Vec::new();
-            if let Some(fill) = fill {
-                shapes.push(Shape::from(egui::epaint::RectShape::filled(band, 2.0, fill)));
+            if let Some(handle) = handle {
+                ui.painter().set(ground, handle.ground(band, fill, in_core));
             }
-            if let Some((strip, hot)) = grips.last().copied() {
-                let (fill, dots) = match (in_core, hot) {
-                    (true, _) => (pal().accent, pal().on_context),
-                    (false, true) => (pal().accent.gamma_multiply(0.3), pal().text),
-                    (false, false) => (pal().bar, pal().text),
-                };
-                shapes.push(Shape::from(egui::epaint::RectShape::filled(strip, 3.5, fill)));
-                for (dx, dy) in [(-2.4, -5.0), (2.4, -5.0), (-2.4, 0.0), (2.4, 0.0), (-2.4, 5.0), (2.4, 5.0)] {
-                    shapes.push(Shape::circle_filled(strip.center() + vec2(dx, dy), 1.4, dots));
-                }
-            }
-            ui.painter().set(ground, Shape::Vec(shapes));
-            rows.push(band);
+            rows.row(band);
         }
-        strip(ui, t(far_side), cool);
-        // The places a layer can go in: before each one and after the last. A line shows where, under the pointer.
-        let between = |i: usize| -> Option<f32> {
-            match (i.checked_sub(1).and_then(|j| rows.get(j)), rows.get(i)) {
-                (Some(a), Some(b)) => Some((a.bottom() + b.top()) / 2.0),
-                (None, Some(b)) => Some(b.top()),
-                (Some(a), None) => Some(a.bottom()),
-                (None, None) => None,
-            }
-        };
-        let line = |ui: &Ui, y: f32| {
-            ui.painter().line_segment([pos2(table.left(), y), pos2(table.right(), y)], Stroke::new(2.0, pal().accent));
-        };
-        if let Some((k, dropped)) = dragged {
-            // Dragged: the line is where it would go, and it goes there when let go.
-            if let Some(at) = ui.input(|i| i.pointer.latest_pos()) {
-                let to = rows.iter().filter(|r| r.center().y < at.y).count();
-                if to != k && to != k + 1 {
-                    if let Some(y) = between(to) {
-                        line(ui, y);
-                    }
-                    if dropped {
-                        moved = Some((k, to));
-                    }
-                }
-            }
-        } else {
-            for i in 0..=rows.len() {
-                let Some(y) = between(i) else { continue };
-                let place = Rect::from_min_max(pos2(table.left(), y - 3.0), pos2(table.right(), y + 3.0));
-                // The line lights wherever the pointer is between the two, and only its plus takes the click: the boxes and
-                // buttons of the rows stand closer together than a place across them could be missed.
-                let plus = pos2(table.left() + 6.0, y);
-                let disc = Rect::from_center_size(plus, egui::Vec2::splat(16.0));
-                let r = ui.interact(disc, ui.scope_id().with(("layer-insert", i)), Sense::click());
-                r.widget_info(|| WidgetInfo::labeled(Role::Button, true, t("Insert Layer Here")));
-                if r.hovered() || ui.rect_contains_pointer(place) {
-                    line(ui, y);
-                    ui.painter().circle_filled(plus, 6.0, pal().accent);
-                    let ink = Stroke::new(1.5, pal().on_context);
-                    ui.painter().line_segment([plus - vec2(3.0, 0.0), plus + vec2(3.0, 0.0)], ink);
-                    ui.painter().line_segment([plus - vec2(0.0, 3.0), plus + vec2(0.0, 3.0)], ink);
-                }
-                if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    insert_at = Some(i);
-                }
-            }
+        crate::row_grips::side(ui, t(far_side), cool);
+        // The places a layer can go in, and a dragged one's.
+        match rows.places(ui, table, t("Insert Layer Here")) {
+            Some(crate::row_grips::Asked::Move(k, to)) => moved = Some((k, to)),
+            Some(crate::row_grips::Asked::Insert(i)) => insert_at = Some(i),
+            None => {}
         }
     });
     // The layers drawn to scale, as tall as the table.
@@ -10218,11 +10508,8 @@ fn layer_editor(
     if let Some(k) = gone.filter(|k| *k < layers.len()) {
         layers.remove(k);
     }
-    if let Some((k, to)) = moved
-        && k < layers.len()
-    {
-        let row = layers.remove(k);
-        layers.insert((if to > k { to - 1 } else { to }).min(layers.len()), row);
+    if let Some((k, to)) = moved {
+        crate::row_grips::put(layers, k, to);
     }
     // One variable layer at most, and one framed: the one just ticked.
     if let Some(k) = varied {
@@ -10245,8 +10532,8 @@ fn layer_editor(
     }
 }
 
-/// The square button that takes a layer away, a cross drawn in code.
-fn layer_delete(ui: &mut Ui, enabled: bool) -> bool {
+/// The square button that takes a row away, a cross drawn in code.
+pub(crate) fn row_delete(ui: &mut Ui, enabled: bool, tip: &str) -> bool {
     let side = ui.spacing().interact_size.y;
     ui.spacing_mut().button_padding.x = 0.0;
     let r = ui.add_enabled(enabled, Button::new("").min_size(vec2(side, side)));
@@ -10255,7 +10542,6 @@ fn layer_delete(ui: &mut Ui, enabled: bool) -> bool {
     let c = r.rect.center();
     ui.painter().line_segment([c + vec2(-3.5, -3.5), c + vec2(3.5, 3.5)], stroke);
     ui.painter().line_segment([c + vec2(-3.5, 3.5), c + vec2(3.5, -3.5)], stroke);
-    let tip = t("Take this layer away");
     r.on_hover_text(tip).on_disabled_hover_text(tip).clicked()
 }
 
@@ -10270,7 +10556,7 @@ pub(crate) struct FamilyDialog {
     show_units: bool,
     /// The components that were on the type when the dialog opened; OK puts them on the type shown.
     elements: Vec<Id>,
-    /// Each type parameter: name, kind, text, computed flag, group, and original length if it has one.
+    /// Each type parameter: name, kind, text, computed flag, group, and the length, power or airflow it was, if it is one.
     fields: Vec<(String, Holds, String, bool, Under, Option<OriginalLength>)>,
     /// A new name being typed, for a duplicate or a rename.
     naming: Naming,
@@ -10304,7 +10590,9 @@ impl FamilyDialog {
                 };
                 let typed = |p: &bimcraft_core::family::Parameter| match values.get(&p.name) {
                     Some(Val::Number(x)) if p.kind == Holds::Length => length(*x),
-                    Some(Val::Number(x)) if matches!(p.kind, Holds::Area | Holds::Volume | Holds::Angle) => {
+                    Some(Val::Number(x))
+                        if matches!(p.kind, Holds::Area | Holds::Volume | Holds::Angle | Holds::Power | Holds::Airflow) =>
+                    {
                         family_shown(p.kind, &plain(*x), m.units, show_units, &m.display)
                     }
                     Some(Val::Number(x)) if p.kind == Holds::YesNo => (if *x != 0.0 { "1" } else { "0" }).to_string(),
@@ -10327,6 +10615,10 @@ impl FamilyDialog {
                         let original = match values.get(&p.name) {
                             Some(Val::Number(x)) if p.kind == Holds::Length => {
                                 Some(OriginalLength { text: length(*x), value: *x, edited: false })
+                            }
+                            // Shown rounded, in kW or cfm.
+                            Some(Val::Number(x)) if matches!(p.kind, Holds::Power | Holds::Airflow) => {
+                                Some(OriginalLength { text: typed(p), value: *x, edited: false })
                             }
                             _ => None,
                         };
@@ -10387,7 +10679,10 @@ impl FamilyDialog {
             if name == self.name && self.opened.get(key) == Some(typed) {
                 continue;
             }
+            // A power or an airflow nobody typed is what it was, not the rounded one shown.
+            let kept = original.as_ref().filter(|_| matches!(kind, Holds::Power | Holds::Airflow)).and_then(|o| o.untouched(typed));
             let v = match kind {
+                _ if kept.is_some() => json!(kept),
                 Holds::FamilyType => crate::editor::text_choice(typed),
                 Holds::Length => json!(
                     original
@@ -10395,7 +10690,7 @@ impl FamilyDialog {
                         .map_or_else(|| units.parse(typed), |original| original.parse(units, typed))
                         .ok_or_else(|| tf("{}: `{}` is not a length", &[key, typed]))?
                 ),
-                Holds::Area | Holds::Volume | Holds::Angle => {
+                Holds::Area | Holds::Volume | Holds::Angle | Holds::Power | Holds::Airflow => {
                     json!(number(&family_typed(*kind, typed, units)?).ok_or_else(|| tf("{}: `{}` is not a number", &[key, typed]))?)
                 }
                 Holds::Number | Holds::Integer => {
@@ -10516,6 +10811,14 @@ impl BimApp {
                                     Holds::Angle => tb.text(key, typed, if d.show_units { "°" } else { "" }),
                                     Holds::Area => tb.text(key, typed, if d.show_units { model.units.area(0.0).1 } else { "" }),
                                     Holds::Volume => tb.text(key, typed, if d.show_units { model.units.volume(0.0).1 } else { "" }),
+                                    Holds::Power | Holds::Airflow => {
+                                        let (_, unit) =
+                                            if *kind == Holds::Power { model.units.power(0.0) } else { model.units.airflow(0.0) };
+                                        let changed = tb.text_changed(key, typed, if d.show_units { unit } else { "" }, "");
+                                        if let Some(original) = original {
+                                            original.edited |= changed;
+                                        }
+                                    }
                                     Holds::FamilyType => {
                                         let choices = model
                                             .families
@@ -10965,6 +11268,8 @@ impl BimApp {
                 let now = match (kind, f.value.as_f64()) {
                     (schedule::Kind::Length, Some(x)) => units.length(x),
                     (schedule::Kind::Area, Some(x)) => format!("{}", (units.area(x * 1e6).0 * 100.0).round() / 100.0),
+                    (schedule::Kind::Power, Some(x)) => measured(units.power(x), false),
+                    (schedule::Kind::Airflow, Some(x)) => measured(units.airflow(x), false),
                     _ => text(&f.value),
                 };
                 // A field of its own width: a grid cell would only be as wide as the last frame's.
@@ -10991,6 +11296,8 @@ impl BimApp {
         let said = |v: &Value| match (kind, v.as_f64()) {
             (schedule::Kind::Length, Some(x)) => units.length(x),
             (schedule::Kind::Area, Some(x)) => format!("{}", (units.area(x * 1e6).0 * 100.0).round() / 100.0),
+            (schedule::Kind::Power, Some(x)) => measured(units.power(x), false),
+            (schedule::Kind::Airflow, Some(x)) => measured(units.airflow(x), false),
             _ => text(v),
         };
         let mut list = f.value.as_array().cloned().unwrap_or_default();
@@ -11436,7 +11743,8 @@ fn visible_in(ui: &mut Ui, key: Id, model: &Model, cat: &str, now: Option<&sched
     out
 }
 
-/// A filter's value as typed, for a field holding `kind`: lengths in `units`, areas in m² or ft².
+/// A filter's value as typed, for a field holding `kind`: lengths in `units`, areas in m² or ft², powers and airflows in the unit
+/// typed or the project's.
 fn filter_value(kind: schedule::Kind, typed: &str, units: Units) -> Result<Value, String> {
     match kind {
         schedule::Kind::Text | schedule::Kind::Image => Ok(json!(typed.trim())),
@@ -11445,6 +11753,8 @@ fn filter_value(kind: schedule::Kind, typed: &str, units: Units) -> Result<Value
         schedule::Kind::Area => {
             number(typed).map(|x| json!(x / units.area(1e6).0)).ok_or_else(|| tf("`{}` is not a number", &[typed.trim()]))
         }
+        schedule::Kind::Power => units.parse_power(typed).map(|x| json!(x)).ok_or_else(|| tf("`{}` is not a number", &[typed.trim()])),
+        schedule::Kind::Airflow => units.parse_airflow(typed).map(|x| json!(x)).ok_or_else(|| tf("`{}` is not a number", &[typed.trim()])),
         _ => number(typed).map(|x| json!(x)).ok_or_else(|| tf("`{}` is not a number", &[typed.trim()])),
     }
 }
@@ -12067,11 +12377,8 @@ impl BimApp {
                                 d.scheduled = Some(picked);
                                 let i = picked;
                                 let kind = kind_of(&fields, &fields[i].name);
-                                let numeric = matches!(
-                                    kind,
-                                    schedule::Kind::Number | schedule::Kind::Length | schedule::Kind::Area | schedule::Kind::Volume
-                                );
-                                let has_units = matches!(kind, schedule::Kind::Length | schedule::Kind::Area | schedule::Kind::Volume);
+                                let numeric = kind.numeric();
+                                let has_units = kind.has_units();
                                 let imperial_length = kind == schedule::Kind::Length && model.units.imperial();
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new(schedfields::named(&fields[i].name)).strong().size(15.0));
@@ -12097,11 +12404,9 @@ impl BimApp {
                                 if ui.button(t("Copy formatting to all fields")).clicked() {
                                     let src = fields[picked].clone();
                                     let numeric_of = |f: &Field| {
-                                        matches!(
-                                            kind_of(&fields, &f.name),
-                                            schedule::Kind::Number | schedule::Kind::Length | schedule::Kind::Area | schedule::Kind::Volume
-                                        )
+                                        kind_of(&fields, &f.name).numeric()
                                     };
+                                    let kinds: Vec<schedule::Kind> = fields.iter().map(|f| kind_of(&fields, &f.name)).collect();
                                     let numeric: Vec<bool> = fields.iter().map(numeric_of).collect();
                                     let src_numeric = numeric.get(picked).copied().unwrap_or(false);
                                     for (j, f) in fields.iter_mut().enumerate() {
@@ -12128,8 +12433,20 @@ impl BimApp {
                                         f.prefix = src.prefix.clone();
                                         f.suffix = src.suffix.clone();
                                         if src_numeric && numeric.get(j).copied().unwrap_or(false) {
-                                            f.format = src.format.clone();
-                                            f.total_format = src.total_format.clone();
+                                            // Feet and small inches are a length's alone, and a unit its own kind's: the core
+                                            // refuses them of another.
+                                            let shared = |fmt: &Option<schedule::FieldFormat>| {
+                                                let mut fmt = fmt.clone()?;
+                                                if kinds.get(j) != Some(&schedule::Kind::Length) {
+                                                    fmt.feet_inches = None;
+                                                }
+                                                if kinds.get(j) != kinds.get(picked) {
+                                                    fmt.unit = None;
+                                                }
+                                                (!fmt.is_empty()).then_some(fmt)
+                                            };
+                                            f.format = shared(&src.format);
+                                            f.total_format = shared(&src.total_format);
                                         }
                                     }
                                     change = Some(json!({"fields": fields}));
@@ -12679,10 +12996,12 @@ Grid::new("schedule-field-values").num_columns(2).spacing(vec2(10.0, 6.0)).min_c
                                                 edited = true;
                                             }
                                         }
-                                        let current = match &r.value {
-                                            Value::Null => String::new(),
-                                            Value::String(s) => s.clone(),
-                                            v => v.to_string(),
+                                        let current = match (&r.value, r.value.as_f64()) {
+                                            (Value::Null, _) => String::new(),
+                                            (Value::String(s), _) => s.clone(),
+                                            (_, Some(x)) if kind == schedule::Kind::Power => measured(units.power(x), false),
+                                            (_, Some(x)) if kind == schedule::Kind::Airflow => measured(units.airflow(x), false),
+                                            (v, _) => v.to_string(),
                                         };
                                         if !several
                                             && let Some(typed) = self.field(ui, key, &format!("cond-value.{ri}"), current, l.id, "")
@@ -13152,15 +13471,9 @@ Grid::new("schedule-field-values").num_columns(2).spacing(vec2(10.0, 6.0)).min_c
                                                     });
                                             });
                                             let kind = kind_of(&fields, &fields[picked].name);
-                                            let numeric = matches!(
-                                                kind,
-                                                schedule::Kind::Number
-                                                    | schedule::Kind::Length
-                                                    | schedule::Kind::Area
-                                                    | schedule::Kind::Volume
-                                            );
+                                            let numeric = kind.numeric();
                                             let has_units =
-                                                matches!(kind, schedule::Kind::Length | schedule::Kind::Area | schedule::Kind::Volume);
+                                                kind.has_units();
                                             let imperial_length = kind == schedule::Kind::Length && model.units.imperial();
                                             if numeric {
                                                 let mut sep = fields[picked].total_format.is_some();
