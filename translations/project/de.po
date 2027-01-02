@@ -296,7 +296,7 @@ msgstr ""
 msgid "Ceiling Luminaire"
 msgstr "Deckenleuchte"
 
-#: crates/core/src/render.rs:9395
+#: crates/core/src/render.rs:9450
 #: crates/core/src/schedule/lists.rs:20
 msgid "Ceiling Plan"
 msgstr "Deckenspiegel"
@@ -496,8 +496,8 @@ msgstr ""
 msgid "Cut to Clipboard"
 msgstr ""
 
-#: crates/core/src/render.rs:11797
-#: crates/core/src/render.rs:12394
+#: crates/core/src/render.rs:11854
+#: crates/core/src/render.rs:12451
 msgid "DN"
 msgstr "AB"
 
@@ -889,7 +889,7 @@ msgstr "Absperrventil"
 #: crates/core/src/family.rs:5737
 #: crates/core/src/model.rs:8876
 #: crates/core/src/railings/starters.rs:141
-#: crates/core/src/view3d.rs:4495
+#: crates/core/src/view3d.rs:4502
 msgid "Glass"
 msgstr "Glas"
 
@@ -1347,7 +1347,7 @@ msgstr "Membran"
 #: crates/core/src/commands.rs:37360
 #: crates/core/src/curtain.rs:336
 #: crates/core/src/family.rs:5737
-#: crates/core/src/model.rs:14260
+#: crates/core/src/model.rs:14268
 #: crates/core/src/quantities.rs:128
 #: crates/core/src/railings/starters.rs:173
 msgid "Metal"
@@ -1382,7 +1382,7 @@ msgid "Multi-Category Tag"
 msgstr ""
 
 #: crates/core/src/areas.rs:483
-#: crates/core/src/render.rs:8899
+#: crates/core/src/render.rs:8954
 msgid "NOT ENCLOSED"
 msgstr "NICHT UMSCHLOSSEN"
 
@@ -1750,8 +1750,8 @@ msgstr ""
 msgid "RAFTERS"
 msgstr ""
 
-#: crates/core/src/render.rs:8899
-#: crates/core/src/render.rs:9251
+#: crates/core/src/render.rs:8954
+#: crates/core/src/render.rs:9306
 msgid "REDUNDANT"
 msgstr "REDUNDANT"
 
@@ -2511,8 +2511,8 @@ msgstr ""
 msgid "Type Mark"
 msgstr ""
 
-#: crates/core/src/render.rs:11797
-#: crates/core/src/render.rs:12394
+#: crates/core/src/render.rs:11854
+#: crates/core/src/render.rs:12451
 msgid "UP"
 msgstr "AUF"
 
@@ -2857,11 +2857,11 @@ msgstr "keine"
 msgid "spatial"
 msgstr ""
 
-#: crates/core/src/model.rs:18133
+#: crates/core/src/model.rs:18191
 msgid "{count} risers at {each} = {total}"
 msgstr ""
 
-#: crates/core/src/model.rs:18135
+#: crates/core/src/model.rs:18193
 msgid "{count} treads at {each} = {total}"
 msgstr ""
 

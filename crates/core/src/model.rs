@@ -12509,6 +12509,23 @@ impl Model {
         // Nor have 43 (schedules in blocks), 44 (dormer cuts) and 45 (ellipses and splines in families).
         self.codes_from_386();
         self.cold_water_from_32();
+        // The library's cased and arched openings shipped as `fixed` before
+        // `Operation::Opening` existed to say a door has no leaf, so a project
+        // that loaded one holds that copy and its vão divided the rooms it
+        // joins. The library now declares `opening`; a copy already in a file
+        // is brought to say the same on read, with no step for its owner. Only
+        // the shipped signature is touched — that name, a door, `fixed`, and
+        // the frame and casing parameters it was made with — so a family of
+        // another operation, or a fixed leaf of any other name, stands.
+        for (name, f) in self.families.iter_mut() {
+            let shipped_vao = matches!(name.as_str(), "Cased Opening" | "Arched Opening")
+                && f.category == crate::family::Category::Door
+                && f.operation == Some(Operation::Fixed)
+                && ["Frame Width", "Casing Width"].iter().all(|p| f.parameters.iter().any(|q| q.name == *p));
+            if shipped_vao {
+                f.operation = Some(Operation::Opening);
+            }
+        }
         // 58 to 59 (dimension types' narrow numbers) has no step. 59 to 60: a file from before revision systems has all its revisions in the one a project starts with.
         self.revisions_in_one_system();
         // 60 to 61 (the parameters every project has from the start) has no step: one of their names is the project's own.
@@ -14078,18 +14095,6 @@ impl Model {
         let centre = axis.at(o.offset, 0.0);
         let side = axis.tangent(o.offset).perp();
         let half = self.wall_thickness_at(w, Some(phase_name)) / 2.0;
-        let above_structure = |layers: &[Layer]| -> f64 {
-            let mut total = 0.0;
-            for layer in layers {
-                if layer.function == Function::Structure {
-                    return total;
-                }
-                if !layer.demolished {
-                    total += layer.thickness;
-                }
-            }
-            total
-        };
         let mut rise: Option<f64> = None;
         for (id, e) in &self.elements {
             let Element::Floor(f) = e else { continue };
@@ -14103,7 +14108,6 @@ impl Model {
                 continue;
             }
             let division = crate::room_outline::division(self, e, *id, phase_name);
-            let own = above_structure(&self.floor_layers_at(f, Some(phase_name)));
             for sign in [1.0, -1.0] {
                 let point = centre + side * (sign * (half + 10.0));
                 let Some(region) = division.iter().find(|region| {
@@ -14113,8 +14117,12 @@ impl Model {
                 }) else {
                     continue;
                 };
-                let cell = above_structure(&crate::room_outline::region_layers(self, e, region, Some(phase_name)));
-                rise = Some(rise.map_or(cell - own, |rise: f64| rise.max(cell - own)));
+                // The cell's finished top as it is drawn (`region_stack`),
+                // against the slab's: the rise is that difference, by the
+                // one anchoring, never a second reckoning of it here.
+                let Some((_, cell_top)) = crate::room_outline::region_stack(self, e, region, Some(phase_name)) else { continue };
+                let cell_rise = cell_top - self.floor_top_at(f, Some(phase_name)).z;
+                rise = Some(rise.map_or(cell_rise, |rise: f64| rise.max(cell_rise)));
             }
         }
         rise.unwrap_or(0.0)
@@ -15675,8 +15683,8 @@ impl Model {
         let id = self.elements.id(id)?;
         let mut q = match self.elements.get(id)? {
             Element::Wall(w) => self.wall_quantities(id, w),
-            Element::Floor(f) => Some(self.floor_quantities(f)),
-            Element::Ceiling(c) => Some(self.ceiling_quantities(c)),
+            Element::Floor(f) => Some(self.floor_quantities(id, f)),
+            Element::Ceiling(c) => Some(self.ceiling_quantities(id, c)),
             Element::Roof(r) => self.roof_quantities(r),
             _ => None,
         }?;
@@ -15712,9 +15720,38 @@ impl Model {
         Some(Quantities { areas: Areas { net: net / thickness, openings: ((gross - net) / thickness).max(0.0) }, plan: None, volume: net })
     }
 
+    /// A divided slab's volume in the last phase, cell by cell from the one
+    /// division the drawing and the takeoff read: each cell at its own
+    /// build-up's depth over its geometric area at the finished faces, and
+    /// what no cell covers — under the walls, outside the rooms — at the
+    /// element's depth, so the cells and the rest together are the element.
+    /// None where no cell carries a build-up of its own, the element's own
+    /// volume standing as it was.
+    fn cell_volume(&self, id: Id, e: &Element, plan: f64, element_depth: f64) -> Option<f64> {
+        let outlines = crate::room_outline::outlines_of(e)?;
+        if !outlines.iter().any(|snapshot| snapshot.regions.iter().any(|region| region.layers.is_some())) {
+            return None;
+        }
+        let phase = self.phases.last()?;
+        let division = crate::room_outline::division(self, e, id, phase);
+        if division.is_empty() {
+            return None;
+        }
+        let covered: f64 = division.iter().map(|region| region.area().max(0.0)).sum();
+        let scale = if covered > plan + 1.0 && covered > 0.0 { plan / covered } else { 1.0 };
+        let cells: f64 = division
+            .iter()
+            .map(|region| {
+                let depth: f64 = crate::room_outline::region_layers(self, e, region, None).iter().map(|l| l.thickness.max(0.0)).sum();
+                region.area().max(0.0) * scale * depth
+            })
+            .sum();
+        Some(cells + (plan - covered * scale).max(0.0) * element_depth)
+    }
+
     /// A floor's net areas and volume: its prisms less its shafts, by its slope, and its plan; its
     /// openings filled for what they take from it.
-    fn floor_quantities(&self, f: &Floor) -> Quantities {
+    fn floor_quantities(&self, id: Id, f: &Floor) -> Quantities {
         let (mut net, mut plan, mut volume) = (0.0, 0.0, 0.0);
         for (ring, bottom, top) in self.floor_prisms(f) {
             let rise = ring.iter().map(|q| top.at(*q) - bottom.at(*q)).fold(0.0, f64::max);
@@ -15734,12 +15771,19 @@ impl Model {
         whole.openings.clear();
         let gross: f64 =
             self.floor_prisms(&whole).into_iter().map(|(ring, _, top)| geom::area(&ring).abs() * (1.0 + top.g.dot(top.g)).sqrt()).sum();
+        if f.shape.is_empty()
+            && f.slope == 0.0
+            && let Some(e) = self.elements.get(id)
+            && let Some(cell_volume) = self.cell_volume(id, e, plan, self.floor_depth_at(f, None))
+        {
+            volume = cell_volume;
+        }
         Quantities { areas: Areas { net, openings: (gross - net).max(0.0) }, plan: Some(plan), volume }
     }
 
     /// A ceiling's net area and volume: its prisms less its shafts, by its underside's slopes, and a sloped one's plan; its
     /// openings filled for what they take from it.
-    fn ceiling_quantities(&self, c: &Ceiling) -> Quantities {
+    fn ceiling_quantities(&self, id: Id, c: &Ceiling) -> Quantities {
         let (mut net, mut plan, mut volume) = (0.0, 0.0, 0.0);
         for (ring, bottom, top) in self.ceiling_prisms(c) {
             let rise = ring.iter().map(|q| top.at(*q) - bottom.at(*q)).fold(0.0, f64::max);
@@ -15759,6 +15803,12 @@ impl Model {
                 None => geom::area(&c.boundary).abs(),
             }
         };
+        if !c.sloped()
+            && let Some(e) = self.elements.get(id)
+            && let Some(cell_volume) = self.cell_volume(id, e, plan, self.ceiling_depth_at(c, None))
+        {
+            volume = cell_volume;
+        }
         Quantities { areas: Areas { net, openings: (gross - net).max(0.0) }, plan: shape.map(|_| plan), volume }
     }
 
@@ -16655,22 +16705,30 @@ impl Model {
         self.floor_volume_at(f, None)
     }
 
-    /// [`floor_volume`](Self::floor_volume) in `phase` (none: last phase).
+    /// [`floor_volume`](Self::floor_volume) in `phase` (none: last phase). A
+    /// flat floor cut into room cells in the last phase holds what its cells
+    /// hold there and the rest with the element (`cell_volume`), the same
+    /// volume its quantities say, never the element's depth over a cell
+    /// finished thicker.
     pub fn floor_volume_at(&self, f: &Floor, phase: Option<&str>) -> f64 {
-        self.floor_prisms_at(f, phase)
-            .into_iter()
-            .map(|(ring, bottom, top)| {
-                let rise = ring.iter().map(|q| top.at(*q) - bottom.at(*q)).fold(0.0, f64::max);
-                self.less_shafts_excluding(&bottom.lift(&ring), rise, None, &f.shaft_exclusions)
-                    .0
-                    .iter()
-                    .map(|piece| {
-                        let (a, c) = (geom::area(piece).abs(), geom::centroid(piece));
-                        a * (top.at(c) - bottom.at(c))
-                    })
-                    .sum::<f64>()
-            })
-            .sum()
+        let (mut volume, mut plan) = (0.0, 0.0);
+        for (ring, bottom, top) in self.floor_prisms_at(f, phase) {
+            let rise = ring.iter().map(|q| top.at(*q) - bottom.at(*q)).fold(0.0, f64::max);
+            for piece in self.less_shafts_excluding(&bottom.lift(&ring), rise, None, &f.shaft_exclusions).0 {
+                let (a, c) = (geom::area(&piece).abs(), geom::centroid(&piece));
+                plan += a;
+                volume += a * (top.at(c) - bottom.at(c));
+            }
+        }
+        if f.shape.is_empty()
+            && f.slope == 0.0
+            && self.floor_phase(phase) == self.phases.last().map(String::as_str)
+            && let Some((id, e)) = self.elements.iter().find(|(_, other)| matches!(other, Element::Floor(other) if std::ptr::eq(other, f)))
+            && let Some(cell_volume) = self.cell_volume(*id, e, plan, self.floor_depth_at(f, phase))
+        {
+            return cell_volume;
+        }
+        volume
     }
 
     /// A ceiling's slabs: its underside less its openings (in convex pieces once one cuts it, or slopes meet), each
@@ -18613,22 +18671,32 @@ impl Model {
     /// have them (`None`: the last phase): a centre line is the centre of the build-up
     /// then, so a finish added on one side moves it as the wall's faces move.
     pub(crate) fn bounding_lines_in_phase(&self, level: impl Key, index: Option<&walls::Index>, phase: Option<&str>) -> Vec<(P2, P2)> {
+        let (mut lines, separators) = self.bounding_lines_split_in_phase(level, index, phase);
+        lines.extend(separators);
+        lines
+    }
+
+    /// [`Model::bounding_lines_in_phase`] with the separation lines apart from the walls': a passage cut in a wall
+    /// (`cut_passages`) stops the wall's lines at its jambs, and a separator drawn across that vão is the designer's
+    /// word that the spaces stay two, so it is never cut with the wall.
+    fn bounding_lines_split_in_phase(&self, level: impl Key, index: Option<&walls::Index>, phase: Option<&str>) -> (Vec<Line>, Vec<Line>) {
         let walls = self.wall_segments_in_phase(&level, index, true, phase);
-        let mut lines: Vec<(P2, P2)> = walls.iter().map(|s| (s.start, s.end)).collect();
+        let lines: Vec<(P2, P2)> = walls.iter().map(|s| (s.start, s.end)).collect();
+        let mut separators: Vec<(P2, P2)> = Vec::new();
         for (a, b) in self.separators_in_phase(level, phase) {
             let (start, end) = (to_centre(b, a, &walls), to_centre(a, b, &walls));
-            lines.push((start, end));
+            separators.push((start, end));
             for (from, drawn, extended) in [(b, a, start), (a, b, end)] {
                 // Keep crossing extensions as before. A parallel end gets a short cap connection, so the separator
                 // stays on its drawn line instead of tilting the whole room boundary towards the wall's centre.
                 if drawn == extended
                     && let Some(centre) = parallel_wall_end(from, drawn, &walls)
                 {
-                    lines.push((drawn, centre));
+                    separators.push((drawn, centre));
                 }
             }
         }
-        lines
+        (lines, separators)
     }
 
     /// Centre lines of the walls that bound the rooms of `level`, arcs as chords.
@@ -18892,8 +18960,11 @@ impl Model {
         phase: Option<&str>,
     ) -> Vec<(P2, P2)> {
         let level = self.guid(level);
-        let mut lines = match at {
-            RoomArea::Centre => self.bounding_lines_in_phase(level, index, phase),
+        // The walls' and columns' lines apart from the separation lines: the
+        // passage cut stops a wall at a vão's jambs, and a separator across
+        // that vão divides again, so it joins the lines after the cut, whole.
+        let (mut lines, separators) = match at {
+            RoomArea::Centre => self.bounding_lines_split_in_phase(level, index, phase),
             RoomArea::Finish => {
                 // The finished faces standing in the phase, layers and all:
                 // a separator is a limit wherever it is drawn, and each end
@@ -18908,8 +18979,7 @@ impl Model {
                     lines.extend(geom::ring_edges(&o));
                 }
                 let separators = extend_separators(&self.separators_in_phase(level, phase), &lines);
-                lines.extend(separators);
-                lines
+                (lines, separators)
             }
             RoomArea::Wall => self.each_wall_room_lines_in_phase(level, index, phase),
         };
@@ -18918,7 +18988,9 @@ impl Model {
                 lines.extend(geom::ring_edges(&o));
             }
         }
-        self.cut_passages(level, phase, lines)
+        let mut lines = self.cut_passages(level, phase, lines);
+        lines.extend(separators);
+        lines
     }
 
     /// The lines with a passage cut in each: a door family or type whose operation
@@ -18931,7 +19003,9 @@ impl Model {
     /// ones after, and a new leaf divides from its own phase. A cased opening
     /// demolished divides again from that phase, as an infilled vão does. Only a
     /// passage in a straight room-bounding wall of `level`, its sill at the
-    /// floor; a vão in a curved wall does not join, a declared limit.
+    /// floor; a vão in a curved wall does not join, a declared limit. The
+    /// separation lines are not among `lines`: they join after the cut, so a
+    /// separator drawn across the vão divides the spaces again.
     fn cut_passages(&self, level: Guid, phase: Option<&str>, lines: Vec<(P2, P2)>) -> Vec<(P2, P2)> {
         let at = phase.and_then(|name| self.phases.iter().position(|p| p == name)).unwrap_or_else(|| self.phases.len().saturating_sub(1));
         // Each passage: its wall's start, unit axis, span along it, half thickness.
@@ -19025,6 +19099,38 @@ impl Model {
                 out.push((c - axis.perp() * half, c + axis.perp() * half));
             }
         }
+        // A room separator drawn across the passage divides again: the cut
+        // above took its stretch inside the passage's rectangle out with the
+        // wall's own lines, so the separator the designer put there to keep
+        // the two spaces apart joined them anyway. Its stretch through the
+        // passage goes back, and only that stretch.
+        for (a, b) in self.separators_in_phase(level, phase) {
+            for &(start, axis, u0, u1, half) in &passages {
+                let local = |p: P2| ((p - start).dot(axis), (p - start).dot(axis.perp()));
+                let (au, av) = local(a);
+                let (bu, bv) = local(b);
+                let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+                let mut inside = true;
+                for (x0, x1, min, max) in [(au, bu, u0, u1), (av, bv, -half, half)] {
+                    let d = x1 - x0;
+                    if d.abs() < 1e-12 {
+                        if x0 < min || x0 > max {
+                            inside = false;
+                        }
+                    } else {
+                        let (t0, t1) = ((min - x0) / d, (max - x0) / d);
+                        lo = lo.max(t0.min(t1));
+                        hi = hi.min(t0.max(t1));
+                    }
+                }
+                if inside && lo < hi {
+                    let (p, q) = (a + (b - a) * lo, a + (b - a) * hi);
+                    if p.dist(q) > 0.5 {
+                        out.push((p, q));
+                    }
+                }
+            }
+        }
         out
     }
 
@@ -19058,8 +19164,9 @@ impl Model {
     ///
     /// A finish face is run on to the chosen boundary of the wall it meets — a neighbour's centre line or its finish face —
     /// so a mixed corner closes as one corner and not a step. Room separation lines, drawn to a face, are run on to the
-    /// chosen boundary of the wall they reach too.
-    fn each_wall_room_lines_in_phase(&self, level: Guid, index: Option<&walls::Index>, phase: Option<&str>) -> Vec<(P2, P2)> {
+    /// chosen boundary of the wall they reach too. The separation lines come back apart, as in
+    /// [`Model::bounding_lines_split_in_phase`]: a separator across a vão is not cut with the wall.
+    fn each_wall_room_lines_in_phase(&self, level: Guid, index: Option<&walls::Index>, phase: Option<&str>) -> (Vec<Line>, Vec<Line>) {
         let keep = |w: &Wall| self.bounding(w, level) && w.room_bounding;
         // Every chosen boundary, and the half-thickness of the wall it belongs to: what a face or a separator runs to.
         let mut lines: Vec<(P2, P2)> = Vec::new();
@@ -19106,15 +19213,16 @@ impl Model {
             }
         }
         lines.extend(extra);
+        let mut separators: Vec<(P2, P2)> = Vec::new();
         for (a, b) in self.separators_in_phase(level, phase) {
             let a = self.run_to_chosen(a, b, &chosen, reach).unwrap_or(a);
             let b = self.run_to_chosen(b, a, &chosen, reach).unwrap_or(b);
-            lines.push((a, b));
+            separators.push((a, b));
         }
         for o in self.bounding_columns_in_phase(level, phase) {
             lines.extend(geom::ring_edges(&o));
         }
-        lines
+        (lines, separators)
     }
 
     /// Where the line from `from` through `p` first meets one of `chosen` beyond `p`, within `reach`; none when it meets

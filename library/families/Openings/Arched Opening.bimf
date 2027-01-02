@@ -28,7 +28,7 @@
   }
  ],
  "name": "Arched Opening",
- "operation": "fixed",
+ "operation": "opening",
  "parameters": [
   {
    "group": "dimensions",

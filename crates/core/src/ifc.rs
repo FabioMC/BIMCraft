@@ -4124,19 +4124,21 @@ pub(crate) fn export_with(m: &Model, reference_rooms: bool, at: Origin, schema: 
         let mut parts = Vec::new();
         for (i, region) in regions.iter().enumerate() {
             let layers = crate::room_outline::region_layers(m, e, region, None);
-            let depth: f64 = layers.iter().map(|l| l.thickness.max(0.0)).sum();
             let (profile, bottom, rise, axis, offset) = match e {
+                // Anchored as the drawing anchors it (`region_stack`): a
+                // floor cell's structure where the slab's stands, its finish
+                // raising the top; a ceiling cell's underside held, growing
+                // up. Offsets here are over the element's level.
                 Element::Floor(f) => {
-                    let top = m.floor_snapshot_at(f, None).and_then(|c| c.top_offset).unwrap_or(f.offset);
-                    (w.profile(&region.boundary, &region.openings), top - depth, depth, ".AXIS3.", real(top))
+                    let (bottom, top) = crate::room_outline::region_stack(m, e, region, None).unwrap_or_default();
+                    let level = m.elevation(f.level);
+                    (w.profile(&region.boundary, &region.openings), bottom - level, top - bottom, ".AXIS3.", real(top - level))
                 }
-                Element::Ceiling(c) => (
-                    w.profile(&region.boundary, &region.openings),
-                    m.ceiling_bottom_offset_at(c, None),
-                    depth,
-                    ".AXIS3.",
-                    real(m.ceiling_bottom_offset_at(c, None) + depth),
-                ),
+                Element::Ceiling(c) => {
+                    let (bottom, top) = crate::room_outline::region_stack(m, e, region, None).unwrap_or_default();
+                    let level = m.elevation(c.level);
+                    (w.profile(&region.boundary, &region.openings), bottom - level, top - bottom, ".AXIS3.", real(top - level))
+                }
                 Element::Wall(wall) => {
                     let Some([from, to]) = region.span else { continue };
                     let length = wall.start.dist(wall.end);

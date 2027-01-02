@@ -523,9 +523,9 @@ for i in 0..2 { cells.push([s + (u + 30) * i, b * 0.62 + s, s + (u + 30) * i + u
 
 # openings without a leaf
 family(OP, "Cased Opening", "Width=1200, Height=2200, Sill Height=0, Frame Width=22, Casing Width=80, @Frame=White Lacquer", "", "1200 x 2200: ; 900 x 2100: Width=900, Height=2100; 2000 x 2300 Oak: Width=2000, Height=2300, Frame=Oak",
-       category="door", operation="fixed", hidden=FRAME, symbols=[*jambs(), *[line((f"-Width / 2", y), ("Width / 2", y), style="Overhead Lines") for y in (T, f"-{T}")]])
+       category="door", operation="opening", hidden=FRAME, symbols=[*jambs(), *[line((f"-Width / 2", y), ("Width / 2", y), style="Overhead Lines") for y in (T, f"-{T}")]])
 family(OP, "Arched Opening", "Width=1200, Height=2400, Sill Height=0, Frame Width=20, Casing Width=90, ?Trim=yes, @Frame=White Lacquer", "", "1200 x 2400: ; 1800 x 2600: Width=1800, Height=2600; Plain 1200 x 2400: Trim=no",
-       category="door", operation="fixed", forms=[*arched(), (ARCH + """
+       category="door", operation="opening", forms=[*arched(), (ARCH + """
 let c = p.Casing_Width;
 if p.Trim { for y in [t / 2, -t / 2 - 18] { let q = [[-w / 2 - c, 0], [-w / 2, 0]];
     for i in 0..=16 { q.push([-w / 2 * cosd(i * 11.25), h - w / 2 + w / 2 * sind(i * 11.25)]); }

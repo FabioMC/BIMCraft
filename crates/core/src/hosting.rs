@@ -579,7 +579,37 @@ impl Model {
     }
 
     /// A floor's, a ceiling's or a roof's pieces in plan, each with the planes of its underside and its top.
+    /// A slab a room has cut into cells with build-ups of their own is its cells'
+    /// pieces, each at its anchored stack (`room_outline::region_stack` — a floor
+    /// cell's finished top raised over its structure, a ceiling cell's underside
+    /// held), and the rest under the walls and outside the rooms at the element's:
+    /// what stands on the face stands on the finish there, as a door's sill does.
     fn slab_pieces(&self, e: &Element) -> Vec<(Vec<P2>, walls::Plane, walls::Plane)> {
+        if matches!(e, Element::Floor(_) | Element::Ceiling(_))
+            && crate::room_outline::refusal(self, e).is_none()
+            && !matches!(e, Element::Ceiling(c) if !self.ceiling_standing_at(c, None))
+            && let Some(id) = self.elements.iter().find_map(|(id, other)| std::ptr::eq(other, e).then_some(*id))
+            && let Some(regions) = crate::room_outline::regions_read(self, e, id, None)
+            && regions.iter().any(|region| region.layers.is_some())
+        {
+            let (boundary, openings) = match e {
+                Element::Floor(f) => (&f.boundary, &f.openings),
+                Element::Ceiling(c) => (&c.boundary, &c.openings),
+                _ => return Vec::new(),
+            };
+            let mut pieces = Vec::new();
+            for region in &regions {
+                let (bottom, top) = crate::room_outline::region_stack(self, e, region, None).unwrap_or_default();
+                for piece in crate::room_outline::region_pieces(region) {
+                    pieces.push((piece, walls::Plane::flat(bottom), walls::Plane::flat(top)));
+                }
+            }
+            let (bottom, top) = crate::room_outline::element_stack(self, e, None).unwrap_or_default();
+            for piece in crate::room_outline::remainder_pieces(boundary, openings, &regions) {
+                pieces.push((piece, walls::Plane::flat(bottom), walls::Plane::flat(top)));
+            }
+            return pieces;
+        }
         match e {
             Element::Floor(f) => self.floor_prisms(f),
             Element::Roof(r) => self.roof_prisms(r),

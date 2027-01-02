@@ -7,8 +7,8 @@ use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
 use super::{
-    Camera, EDGE, Image, P3, SLAB, Scene, Solid, VisualStyle, cross, dot, layered_with_omitting, mix, mul, outline,
-    solids_cancellable_for_view, solids_cancellable_for_view_at, sub, unit, weighed,
+    Camera, EDGE, Image, P3, SLAB, Scene, Solid, VisualStyle, cross, dot, layered_with_omitting, mix, mul, outline, solid_layer_statuses,
+    solid_layers, solids_cancellable_for_view, solids_cancellable_for_view_at, sub, unit, weighed,
 };
 use crate::geom::{self, P2};
 use crate::graphics::{Detail, Look};
@@ -279,7 +279,13 @@ impl CapSource {
                         continue;
                     }
                     let ring: Vec<P2> = if geom::area(&ring) < 0.0 { ring.into_iter().rev().collect() } else { ring };
-                    let owner_layers = layers_of(m, owner, look.phase());
+                    // The piece's own build-up: a room cell's where it lies in
+                    // one, so its cap is filled and washed as the cell's layer
+                    // there, not as the element's layer at the same place.
+                    let owner_layers = match m.elements.get(owner) {
+                        Some(Element::Floor(_) | Element::Ceiling(_) | Element::Wall(_)) => solid_layers(m, &p.solid, look.phase()),
+                        _ => layers_of(m, owner, look.phase()),
+                    };
                     let layer: Option<&Layer> = p.layer.and_then(|k| owner_layers.get(k));
                     // A framing member's in the framing type's material, where it has one of its own.
                     let framing = member.filter(|m| *m).and(layer).zip(crate::framing::material_of(m, owner));
@@ -290,23 +296,10 @@ impl CapSource {
                     // A layer marked demolished in the view's phase is capped in the demolished
                     // override's cut colour, as a section bands it; the rest of the element as it stands.
                     // A layer new in the view's phase is capped in the new-work override's alike.
-                    let demolished = layer.is_some_and(|l| l.demolished)
+                    let layer_status = p.layer.and_then(|k| solid_layer_statuses(m, &p.solid, look.phase()).get(k).copied());
+                    let demolished = (layer.is_some_and(|l| l.demolished) || layer_status == Some(crate::model::LayerStatus::Demolished))
                         && matches!(m.elements.get(owner), Some(Element::Floor(_) | Element::Ceiling(_)));
-                    let new = match m.elements.get(owner) {
-                        Some(Element::Wall(w)) => {
-                            p.layer.and_then(|k| m.wall_layer_statuses_at(w, look.phase()).get(k).copied())
-                                == Some(crate::model::LayerStatus::New)
-                        }
-                        Some(Element::Floor(f)) => {
-                            p.layer.and_then(|k| m.floor_layer_statuses_at(f, look.phase()).get(k).copied())
-                                == Some(crate::model::LayerStatus::New)
-                        }
-                        Some(Element::Ceiling(c)) => {
-                            p.layer.and_then(|k| m.ceiling_layer_statuses_at(c, look.phase()).get(k).copied())
-                                == Some(crate::model::LayerStatus::New)
-                        }
-                        _ => false,
-                    };
+                    let new = layer_status == Some(crate::model::LayerStatus::New);
                     let status = if demolished {
                         look.demolished()
                     } else if new {

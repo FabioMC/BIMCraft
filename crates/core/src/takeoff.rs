@@ -696,8 +696,10 @@ pub fn eval(m: &Model, t: &Takeoff) -> Result<Eval, String> {
         // nothing there — and what no cell covers with the element's, so the
         // substrate laid over the whole slab still counts outside the rooms.
         // The cells and the rest together are the element's net area, neither
-        // more nor less: a division claiming more than the element is scaled
-        // back to it and said, never summed twice.
+        // more nor less — save the strip a demolished wall stood on between two
+        // parts of the slab, which one part's cell closes and counts once, as
+        // the drawing paints it: a division claiming more than the element and
+        // that strip together is scaled back to it and said, never summed twice.
         let divided: Vec<crate::model::OutlineRegion> = match e {
             Element::Floor(_) | Element::Ceiling(_) => crate::room_outline::division(m, e, *id, &last_phase),
             _ => crate::room_outline::regions_at(m, e, None).map(|regions| regions.to_vec()).unwrap_or_default(),
@@ -723,7 +725,8 @@ pub fn eval(m: &Model, t: &Takeoff) -> Result<Eval, String> {
                     crate::room_outline::region_statuses(m, e, region, None),
                 ));
             }
-            if covered > area.net + 1.0 {
+            let strip = if covered > area.net + 1.0 { crate::room_outline::demolished_strip_allowance(m, e, &last_phase) } else { 0.0 };
+            if covered > area.net + 1.0 + strip {
                 warnings.insert(format!(
                     "{id}: its room regions cover {:.2} m² of its {:.2} m²; counted scaled to the element, not twice",
                     covered / 1e6,

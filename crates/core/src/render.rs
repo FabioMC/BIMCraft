@@ -5689,15 +5689,31 @@ fn section_base_cancellable(
                         if sub.len() < 3 {
                             continue;
                         }
-                        let bounds = crate::model::Variable::bounds(None, &stretch, zhi - zlo);
+                        // Banded at the stretch's anchored stack, as it stands
+                        // in 3D: a floor cell's finish over its structure
+                        // stands above the element's top here too, not squeezed
+                        // into the element's depth; a ceiling cell's lining
+                        // grows up from its held underside.
+                        let (stack_bottom, stack_top) = match region {
+                            Some(region) => crate::room_outline::region_stack(m, e, region, look.phase()),
+                            None => crate::room_outline::element_stack(m, e, look.phase()),
+                        }
+                        .unwrap_or((zlo, zhi));
+                        let bounds = crate::model::Variable::bounds(None, &stretch, stack_top - stack_bottom);
                         for (k, layer) in stretch.iter().enumerate() {
                             let (Some(&down_top), Some(&down_bottom)) = (bounds.get(k), bounds.get(k + 1)) else { continue };
-                            let (top, bottom) = (zhi - down_top, zhi - down_bottom);
+                            let (top, bottom) = (stack_top - down_top, stack_top - down_bottom);
                             if top - bottom <= 1e-6 {
                                 continue;
                             }
-                            let part = geom::clip(&geom::clip(&sub, |q| q.1 - bottom), |q| top - q.1);
-                            if part.len() >= 3 {
+                            let mut parts = vec![geom::clip(&geom::clip(&sub, |q| q.1 - bottom), |q| top - q.1)];
+                            if top > zhi + 1e-6 {
+                                parts.push(vec![P2(x0, bottom.max(zhi)), P2(x1, bottom.max(zhi)), P2(x1, top), P2(x0, top)]);
+                            }
+                            if bottom < zlo - 1e-6 {
+                                parts.push(vec![P2(x0, bottom), P2(x1, bottom), P2(x1, top.min(zlo)), P2(x0, top.min(zlo))]);
+                            }
+                            for part in parts.into_iter().filter(|part| part.len() >= 3) {
                                 let room = (top - bottom) * d.view.scale;
                                 cut_layer(&mut d, m, layer, &part, P2(1.0, 0.0), room);
                                 match statuses.get(k) {
@@ -5709,9 +5725,13 @@ fn section_base_cancellable(
                             }
                             if k > 0 {
                                 d.part(Part::Pattern);
-                                for (lx0, lx1) in view3d::crossings(&sub, P2(0.0, top), P2(1.0, 0.0)) {
-                                    if lx1 - lx0 > 1e-6 {
-                                        d.line(&[P2(lx0, top), P2(lx1, top)], Pen::PROJECTION, INK, false);
+                                if top > zhi + 1e-6 || top < zlo - 1e-6 {
+                                    d.line(&[P2(x0, top), P2(x1, top)], Pen::PROJECTION, INK, false);
+                                } else {
+                                    for (lx0, lx1) in view3d::crossings(&sub, P2(0.0, top), P2(1.0, 0.0)) {
+                                        if lx1 - lx0 > 1e-6 {
+                                            d.line(&[P2(lx0, top), P2(lx1, top)], Pen::PROJECTION, INK, false);
+                                        }
                                     }
                                 }
                                 d.part(Part::Cut);
@@ -5819,10 +5839,45 @@ fn section_base_cancellable(
                 if x1 - x0 <= 1e-6 {
                     continue;
                 }
-                for (_layer, bottom, thick) in &bands {
-                    let z0 = m.elevation(level) + bottom;
-                    let band = [P2(x0, z0), P2(x1, z0), P2(x1, z0 + thick), P2(x0, z0 + thick)];
-                    status_band(&mut d, over, &band);
+                // The element's band stops where a room cell with a build-up
+                // of its own begins: that stretch was banded in the cell's
+                // layers and statuses above, at the cell's own heights, and
+                // the element's layer does not stand there to be washed.
+                let mut spans = vec![(x0, x1)];
+                if let Some(e) = m.elements.get(owner)
+                    && let Some(regions) = crate::room_outline::regions_read(m, e, owner, look.phase())
+                    && regions.iter().any(|region| region.has_own())
+                {
+                    let mut cuts = vec![x0, x1];
+                    for region in &regions {
+                        for (a, b) in geom::ring_edges(&region.boundary) {
+                            if let Some(p) = geom::line_intersection(v.start, v.end, a, b)
+                                && geom::dist_to_segment(p, a, b) <= TOL
+                            {
+                                let t = (p - v.start).dot(u);
+                                if x0 + TOL < t && t < x1 - TOL {
+                                    cuts.push(t);
+                                }
+                            }
+                        }
+                    }
+                    cuts.sort_by(f64::total_cmp);
+                    cuts.dedup_by(|a, b| (*a - *b).abs() <= TOL);
+                    spans = cuts
+                        .windows(2)
+                        .map(|pair| (pair[0], pair[1]))
+                        .filter(|(a, b)| {
+                            let at = v.start + u * ((a + b) / 2.0);
+                            !crate::room_outline::region_holding(m, e, look.phase(), at).is_some_and(|region| region.has_own())
+                        })
+                        .collect();
+                }
+                for (x0, x1) in spans {
+                    for (_layer, bottom, thick) in &bands {
+                        let z0 = m.elevation(level) + bottom;
+                        let band = [P2(x0, z0), P2(x1, z0), P2(x1, z0 + thick), P2(x0, z0 + thick)];
+                        status_band(&mut d, over, &band);
+                    }
                 }
             }
         }
@@ -10822,11 +10877,13 @@ fn ceiling(
         }
     }
     // The regions the rooms of this phase cut it into, as a floor's in plan: each
-    // region's boundary, and a region with a composition of its own in its bottom
-    // layer's surface, washed where that layer is new or demolished in this phase.
-    if let Some(regions) = crate::room_outline::regions_of(m, &c.outlines, look.phase()) {
+    // region's boundary at the finished faces, and a region with a composition of
+    // its own in its bottom layer's surface, washed where that layer is new or
+    // demolished in this phase. The one division a floor's plan reads, not the
+    // standing snapshot alone.
+    if let Some(regions) = m.elements.get(id).and_then(|e| crate::room_outline::regions_read(m, e, id, look.phase())) {
         let own = Element::Ceiling(c.clone());
-        for region in regions {
+        for region in &regions {
             if region.boundary.len() < 3 {
                 continue;
             }

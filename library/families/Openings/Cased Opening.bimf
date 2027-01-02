@@ -16,7 +16,7 @@
   }
  ],
  "name": "Cased Opening",
- "operation": "fixed",
+ "operation": "opening",
  "parameters": [
   {
    "group": "dimensions",

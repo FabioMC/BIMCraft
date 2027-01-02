@@ -4719,8 +4719,11 @@ impl BimApp {
                                             // Two areas, each named on the base the
                                             // project measures rooms by (Room Area
                                             // Computation): the room's, as its tag
-                                            // shows it, and the floor cell's, where
-                                            // the slab is cut on that same base.
+                                            // shows it, and the floor cell's named
+                                            // on that same base. The cell demarcated
+                                            // in the view is its geometry at the
+                                            // finished faces, cut and counted there
+                                            // on every measure.
                                             let measured = room.measured.as_ref().unwrap_or(region);
                                             let (area, unit) = model.area(measured.area().max(0.0));
                                             let area = format!("{area:.2} {unit}");

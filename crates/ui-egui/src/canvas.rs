@@ -732,6 +732,12 @@ pub struct Canvas {
     pub(crate) stair_part: Option<(Id, usize)>,
     /// The flight or landing of the ramp selected picked on its own, by Tab or a click on it (`ramps::pieces`).
     pub(crate) ramp_part: Option<(Id, usize)>,
+    /// Where the click that selected a floor or ceiling landed on it, in model
+    /// millimetres: the room cell there is the virtual floor demarcated, not
+    /// every cell of the slab. None where the selection came from a box, Tab
+    /// or a schedule row, and then every cell is demarcated. Cleared by every
+    /// `pick_up`, set by the plan click that follows it.
+    pub(crate) cell_pick: Option<(Id, P2)>,
     /// A selected level's end being dragged in a section or an elevation: the level, and whether
     /// it's its far end.
     level_grip: Option<(Id, bool)>,
@@ -835,6 +841,7 @@ impl Default for Canvas {
             stair_grip: None,
             stair_part: None,
             ramp_part: None,
+            cell_pick: None,
             level_grip: None,
             level_jog: None,
             framing_grip: None,
@@ -1049,6 +1056,7 @@ impl Canvas {
             room: self.room,
             level: self.level,
             under: self.under.clone(),
+            cell_pick: self.cell_pick,
             ..Canvas::default()
         }
     }
@@ -4903,12 +4911,36 @@ impl BimApp {
         self.paint_underlay(ui.ctx(), &ground, rect, view, under.as_ref(), false);
         // The floor or roof being shaped is drawn as it is, not in the selection's colour: edit mode's marks are what's lit.
         let shaped = self.shaping();
+        // The cells a selected slab demarcates, in this view's phase as its
+        // template resolves it — the view's own graphics alone miss a phase
+        // the template sets, and the division was then read in the last
+        // phase, or not at all where the rooms stand in another. The clicked
+        // cell alone where a click picked one (`cell_pick`).
+        let view_phase =
+            self.graphics_shown_for(key).phase.filter(|phase| model.phases.contains(phase)).or_else(|| model.phases.last().cloned());
+        let cell_lit: Vec<(Id, Vec<bimcraft_core::model::OutlineRegion>)> = match &view_phase {
+            Some(phase) => self
+                .selection
+                .iter()
+                .filter_map(|id| {
+                    let element = model.elements.get(*id)?;
+                    let pick = self.canvas.cell_pick.filter(|(picked, _)| picked == id).map(|(_, at)| at);
+                    let cells = bimcraft_core::room_outline::demarcated(&model, element, *id, phase, pick);
+                    (!cells.is_empty()).then_some((*id, cells))
+                })
+                .collect(),
+            None => Vec::new(),
+        };
         // A group selected lights its members; a curtain wall selected stays as it is drawn, for the part Tab picks to be seen.
         let alone = self.parts_lit_alone();
         let mut marked: Vec<Id> = crate::curtain::tinted_selection(&model, &bimcraft_core::groups::with_members(&model, &self.selection))
             .into_iter()
             // The sweep, the reveal, the fascia or the gutter picked is what's selected, not its wall or its roof.
-            .filter(|id| Some(*id) != shaped && !alone.contains(&Some(*id)))
+            // A slab demarcated by its cells is not lit whole either: its
+            // selection fill over the original outline, bathroom strip and
+            // all, is what hid the cell demarcation under it — the cells
+            // below are its selection, as a curtain wall's part is its own.
+            .filter(|id| Some(*id) != shaped && !alone.contains(&Some(*id)) && !cell_lit.iter().any(|(lit, _)| lit == id))
             .collect();
         // A railing's hosts, while they are edited.
         marked.extend(self.railing_hosts_lit());
@@ -4942,7 +4974,7 @@ impl BimApp {
         let painted_hover = if matches!(self.tool, Tool::Align(_) | Tool::FramingTag) || layer || sketch_trim || dimensioning || boxing {
             None
         } else {
-            crate::curtain::tinted_hover(&model, &self.selection, hovered)
+            crate::curtain::tinted_hover(&model, &self.selection, hovered).filter(|id| !cell_lit.iter().any(|(lit, _)| lit == id))
         };
         // A dimension being changed is drawn as it will be instead, over the plan: its old numbers would lie under the new.
         let changing = match self.canvas.drag {
@@ -5037,9 +5069,7 @@ impl BimApp {
             {
                 lit_rooms.push(id);
             }
-            let view_phase =
-                self.graphics_now().phase.filter(|phase| model.phases.contains(phase)).or_else(|| model.phases.last().cloned());
-            if let Some(view_phase) = view_phase {
+            if let Some(view_phase) = &view_phase {
                 for id in lit_rooms {
                     // The room being configured is demarcated in the phase the
                     // screen is reading its boundary in, which may not be the
@@ -5076,64 +5106,38 @@ impl BimApp {
                 }
             }
         }
-        // A selected floor or ceiling the rooms have cut: its cells with a
-        // composition of their own demarcated, not only the element's original
-        // outline — selecting the bedroom's new floor lit the slab whole, the
-        // strip inside the bathroom with it and the tooth in the bedroom's
-        // corner out of it, which is graphically wrong where the cell is a
-        // virtual floor of its own. The element's outline still shows as the
-        // selection has it; the cells stand over it in the picked colour.
+        // The demarcated cells of a selected slab (`cell_lit`, above): the
+        // clicked room's cell alone where a click picked one, every cell
+        // where the selection came from elsewhere, and the element itself
+        // not lit whole, so the demarcation is the selection seen — not a
+        // pale outline over the slab's blue fill across both rooms, which is
+        // what demarcating every cell under that fill read as. A cell with a
+        // composition of its own stands stronger; a clicked cell stands at
+        // full strength either way, inherited layers or not.
         {
-            let view_phase =
-                self.graphics_now().phase.filter(|phase| model.phases.contains(phase)).or_else(|| model.phases.last().cloned());
-            if let Some(view_phase) = view_phase {
-                for id in &self.selection {
-                    let Some(element) = model.elements.get(*id) else { continue };
-                    if !matches!(element, Element::Floor(_) | Element::Ceiling(_)) {
-                        continue;
-                    }
-                    // The gate is the division as it stands, not a snapshot
-                    // with a composition of its own on this element: the
-                    // bedroom's floor is one element and the bathroom's
-                    // another, the own composition living on the bathroom's,
-                    // so gating on this element's snapshot left the bedroom's
-                    // pick showing only the slab's original outline while
-                    // selecting the room demarcated it right. A slab no room
-                    // cuts and no region finishes keeps its outline alone.
-                    let cells = bimcraft_core::room_outline::division(&model, element, *id, &view_phase);
-                    if !cells.iter().any(|region| region.room.is_some() || region.layers.is_some()) {
-                        continue;
-                    }
-                    let accent = crate::curtain::picked_part_color();
-                    // Every cell of the division is demarcated, not only the
-                    // ones with a composition of their own: the bedroom's
-                    // cell stands with the element's layers where only the
-                    // bathroom was given its own, and lighting own cells
-                    // alone left the bedroom's pick showing the slab's
-                    // original outline across both rooms. A cell of its own
-                    // stands stronger; the rest still read as the virtual
-                    // floors they are, each by its room's perimeter.
-                    for region in &cells {
-                        let strength = if region.layers.is_some() { 1.0 } else { 0.55 };
-                        let mut mesh = Mesh::default();
-                        for ring in bimcraft_core::room_outline::region_pieces(region) {
-                            let first = mesh.vertices.len() as u32;
-                            for q in &ring {
-                                mesh.colored_vertex(pos(rect.min, view.px(*q)), accent.gamma_multiply(0.25 * strength));
-                            }
-                            for [a, b, c] in geom::triangulate(&ring) {
-                                mesh.add_triangle(first + a as u32, first + b as u32, first + c as u32);
-                            }
+            let accent = crate::curtain::picked_part_color();
+            for (id, cells) in &cell_lit {
+                let clicked = self.canvas.cell_pick.is_some_and(|(picked, _)| picked == *id);
+                for region in cells {
+                    let strength = if clicked || region.layers.is_some() { 1.0 } else { 0.55 };
+                    let mut mesh = Mesh::default();
+                    for ring in bimcraft_core::room_outline::region_pieces(region) {
+                        let first = mesh.vertices.len() as u32;
+                        for q in &ring {
+                            mesh.colored_vertex(pos(rect.min, view.px(*q)), accent.gamma_multiply(0.25 * strength));
                         }
-                        p.add(Shape::mesh(mesh));
-                        // The cell's openings outlined too, as a selected
-                        // room's holes are: the bathroom cut out of the
-                        // bedroom's cell is part of its perimeter.
-                        for ring in std::iter::once(&region.boundary).chain(&region.openings) {
-                            let pts: Vec<Pos2> = ring.iter().map(|q| pos(rect.min, view.px(*q))).collect();
-                            p.add(Shape::closed_line(pts.clone(), Stroke::new(8.0, accent.gamma_multiply(0.35 * strength))));
-                            p.add(Shape::closed_line(pts, Stroke::new(3.5, accent.gamma_multiply(strength))));
+                        for [a, b, c] in geom::triangulate(&ring) {
+                            mesh.add_triangle(first + a as u32, first + b as u32, first + c as u32);
                         }
+                    }
+                    p.add(Shape::mesh(mesh));
+                    // The cell's openings outlined too, as a selected room's
+                    // holes are: the bathroom cut out of the bedroom's cell
+                    // is part of its perimeter.
+                    for ring in std::iter::once(&region.boundary).chain(&region.openings) {
+                        let pts: Vec<Pos2> = ring.iter().map(|q| pos(rect.min, view.px(*q))).collect();
+                        p.add(Shape::closed_line(pts.clone(), Stroke::new(8.0, accent.gamma_multiply(0.35 * strength))));
+                        p.add(Shape::closed_line(pts, Stroke::new(3.5, accent.gamma_multiply(strength))));
                     }
                 }
             }
@@ -6293,6 +6297,10 @@ impl BimApp {
     pub(crate) fn pick_up(&mut self, found: Vec<Id>, mods: Modifiers) {
         // A wall sweep is picked only in the 3D view, after this (`orbit/sweep_edit.rs`).
         self.sweep_sel = None;
+        // The room cell a plan click picked is that click's: a selection made
+        // any other way demarcates every cell, and the plan click sets this
+        // again after picking up.
+        self.canvas.cell_pick = None;
         self.reveal.sel = None;
         self.fascia_sel = None;
         self.gutter_sel = None;
@@ -6512,6 +6520,17 @@ impl BimApp {
                 let picked = if chain.is_empty() { hovered.into_iter().collect() } else { chain };
                 self.pick_up(picked, mods);
                 self.canvas.chain_clear();
+                // A click on a floor or ceiling the rooms have cut picks the
+                // cell it landed in beside the element: that cell alone is
+                // demarcated, so the bathroom strip of the bedroom's slab
+                // does not light with the bedroom. Where it landed is kept,
+                // not which room: the division is read afresh each frame.
+                if !mods.shift
+                    && let Some(id) = hovered.filter(|id| self.selection.contains(id))
+                    && matches!(m.elements.get(id), Some(Element::Floor(_) | Element::Ceiling(_)))
+                {
+                    self.canvas.cell_pick = Some((id, v.mm(at)));
+                }
             }
             Tool::PickNewHost => self.rehost_click(hovered, v.mm(at), SNAP / v.scale),
             Tool::Door | Tool::Window
