@@ -1766,68 +1766,76 @@ fn a_separator_across_a_cased_opening_divides_the_joined_spaces_again() {
 }
 
 #[test]
-fn the_librarys_cased_opening_joins_the_two_spaces_and_a_separator_across_it_divides_again() {
-    // Fabio's real file: the vão is the library's Cased Opening family, 415 mm
-    // in the partition, and the room recognised only one side of it. The
-    // family shipped as `fixed` before `Operation::Opening` existed to say a
-    // door has no leaf, so the passage read as a fixed leaf and divided. The
-    // library now declares `opening`, and a copy already loaded into a file
-    // is brought to say the same when the file is read (`Model::migrate`),
-    // with no step for its owner. This is that family as it ships, not a
-    // project type with the operation set by hand.
+fn any_door_family_whose_operation_is_an_opening_joins_the_spaces() {
+    // A cased opening is a door: category Door, operation Opening (no leaf).
+    // What joins the spaces is the operation, never the family's name or
+    // where it came from — a family made in the project under any name, one
+    // downloaded, one renamed. A leaf (swing, fixed, any other operation)
+    // divides while it stands, and a separator across the vão divides again.
+    let walls = |s: &mut Session| {
+        run(s, "wall", json!({"points": [[0, 0], [8000, 0], [8000, 4000], [0, 4000]], "closed": true}));
+        run(s, "wall", json!({"points": [[4000, 0], [4000, 4000]], "type": "Interior - 100mm"}));
+    };
+    let joined_area = |s: &mut Session| {
+        let room = id(&run(s, "room", json!({"point": [2000, 2000], "name": "Room"})));
+        crate::room_outline::room_boundary(&s.model, room, "Existing").expect("the room closes").area() / 1e6
+    };
+    // A door family made here, named nothing like the library's, its
+    // operation set to opening as the family editor's Operation row sets it.
+    let mut s = Session::new();
+    walls(&mut s);
+    run(
+        &mut s,
+        "family",
+        json!({"name": "Vão do projetista", "category": "door", "operation": "opening",
+        "parameters": [{"name": "Width", "value": 415}, {"name": "Height", "value": 2100}],
+        "types": {"415 x 2100": {"Width": 415, "Height": 2100}},
+        "forms": [{"sketch": [
+            {"start": [0, -200], "end": ["Width", -200]}, {"start": ["Width", -200], "end": ["Width", 200]},
+            {"start": ["Width", 200], "end": [0, 200]}, {"start": [0, 200], "end": [0, -200]}
+        ], "from": 0, "to": "Height", "void": true, "cuts": "host"}]}),
+    );
+    assert_eq!(s.model.families["Vão do projetista"].operation, Some(crate::model::Operation::Opening));
+    run(&mut s, "door", json!({"at": [4000, 2000], "family": "Vão do projetista", "type": "415 x 2100"}));
+    assert!(joined_area(&mut s) > 28.0, "any opening door joins the two spaces");
+    // A separator across the vão is the designer's limit: divides again.
+    run(&mut s, "room_separator", json!({"points": [[4000, 1700], [4000, 2300]]}));
+    let room =
+        s.model.elements.iter().find_map(|(id, e)| matches!(e, crate::model::Element::Room(_)).then_some(id)).expect("the room stands");
+    let area = crate::room_outline::room_boundary(&s.model, room, "Existing").expect("the room closes").area() / 1e6;
+    assert!(area < 17.0, "the separator across the vão divides again: {area}");
+    // The same family with a leaf divides, whatever it is called.
+    for op in ["swing", "fixed"] {
+        let mut s = Session::new();
+        walls(&mut s);
+        run(
+            &mut s,
+            "family",
+            json!({"name": "Vão do projetista", "category": "door", "operation": op,
+            "parameters": [{"name": "Width", "value": 415}, {"name": "Height", "value": 2100}],
+            "types": {"415 x 2100": {"Width": 415, "Height": 2100}},
+        "forms": [{"sketch": [
+            {"start": [0, -200], "end": ["Width", -200]}, {"start": ["Width", -200], "end": ["Width", 200]},
+            {"start": ["Width", 200], "end": [0, 200]}, {"start": [0, 200], "end": [0, -200]}
+        ], "from": 0, "to": "Height", "void": true, "cuts": "host"}]}),
+        );
+        run(&mut s, "door", json!({"at": [4000, 2000], "family": "Vão do projetista", "type": "415 x 2100"}));
+        assert!(joined_area(&mut s) < 17.0, "a {op} leaf divides");
+    }
+    // The library's shipped vão families declare opening as data; nothing
+    // migrates a copy already in a file by name or signature — its owner
+    // sets Operation = Opening (no leaf) in the family editor, visibly.
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library/families/Openings");
     let mut s = Session::new();
-    run(&mut s, "wall", json!({"points": [[0, 0], [8000, 0], [8000, 4000], [0, 4000]], "closed": true}));
-    run(&mut s, "wall", json!({"points": [[4000, 0], [4000, 4000]], "type": "Interior - 100mm"}));
     run(&mut s, "family", json!({"path": root.join("Cased Opening.bimf")}));
     run(&mut s, "family", json!({"path": root.join("Arched Opening.bimf")}));
     assert_eq!(s.model.families["Cased Opening"].operation, Some(crate::model::Operation::Opening), "the library declares no leaf");
     assert_eq!(s.model.families["Arched Opening"].operation, Some(crate::model::Operation::Opening));
-    // The copy his file already holds, as it shipped: `fixed`. Reading the
-    // file again settles it, and nothing else is touched.
-    for name in ["Cased Opening", "Arched Opening"] {
-        s.model_mut().families.get_mut(name).unwrap().operation = Some(crate::model::Operation::Fixed);
-    }
+    s.model_mut().families.get_mut("Cased Opening").unwrap().operation = Some(crate::model::Operation::Fixed);
     s.model_mut().migrate();
-    for name in ["Cased Opening", "Arched Opening"] {
-        assert_eq!(s.model.families[name].operation, Some(crate::model::Operation::Opening), "{name} as read from his file");
-    }
-    // His vão: a type of the family 415 wide, in the partition.
-    s.model_mut()
-        .families
-        .get_mut("Cased Opening")
-        .unwrap()
-        .types
-        .insert("415 x 2100".into(), [("Width".into(), json!(415)), ("Height".into(), json!(2100))].into_iter().collect());
-    let door = id(&run(&mut s, "door", json!({"at": [4000, 2000], "family": "Cased Opening", "type": "415 x 2100"})));
-    let dims = s.model.opening_type(s.model.elements.get(door).unwrap()).expect("the vão's size");
-    near(&json!(dims.width), 415.0);
-    let room = id(&run(&mut s, "room", json!({"point": [2000, 2000], "name": "Room", "number": "15"})));
-    let area = |s: &Session, phase: &str| crate::room_outline::room_boundary(&s.model, room, phase).expect("the room closes").area() / 1e6;
-    assert!(area(&s, "Existing") > 28.0, "the two spaces are one room through the vão: {}", area(&s, "Existing"));
-    assert!(area(&s, "New Construction") > 28.0, "and stay one room");
-    // At every measure the project may take its rooms — centre line, finished
-    // face (Fabio's), each wall's own — the vão joins.
-    for at in ["centre", "finish", "wall"] {
-        run(&mut s, "room_area", json!({"at": at}));
-        assert!(area(&s, "New Construction") > 28.0, "joined at {at}: {}", area(&s, "New Construction"));
-    }
-    // A separator drawn across the vão, in the partition's line, is the
-    // designer's word that the spaces stay two: it divides again, at every
-    // measure — it is not cut with the wall it crosses.
-    run(&mut s, "room_separator", json!({"points": [[4000, 1700], [4000, 2300]]}));
-    for at in ["centre", "finish", "wall"] {
-        run(&mut s, "room_area", json!({"at": at}));
-        assert!(area(&s, "New Construction") < 17.0, "the separator across the vão divides at {at}: {}", area(&s, "New Construction"));
-    }
-    // A fixed leaf of the same width is a leaf: it divides while it stands,
-    // whatever the migration did to the shipped vão families.
-    let mut s = Session::new();
-    run(&mut s, "wall", json!({"points": [[0, 0], [8000, 0], [8000, 4000], [0, 4000]], "closed": true}));
-    run(&mut s, "wall", json!({"points": [[4000, 0], [4000, 4000]], "type": "Interior - 100mm"}));
-    run(&mut s, "type", json!({"category": "door", "name": "Fixed 415", "width": 415, "height": 2100, "operation": "fixed"}));
-    run(&mut s, "door", json!({"at": [4000, 2000], "type": "Fixed 415"}));
-    let room = id(&run(&mut s, "room", json!({"point": [2000, 2000], "name": "Room"})));
-    let area = crate::room_outline::room_boundary(&s.model, room, "Existing").expect("the room closes").area() / 1e6;
-    assert!(area < 17.0, "the fixed leaf divides: {area}");
+    assert_eq!(
+        s.model.families["Cased Opening"].operation,
+        Some(crate::model::Operation::Fixed),
+        "no hidden migration by signature: the operation is the owner's to set"
+    );
 }

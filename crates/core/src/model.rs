@@ -12509,23 +12509,6 @@ impl Model {
         // Nor have 43 (schedules in blocks), 44 (dormer cuts) and 45 (ellipses and splines in families).
         self.codes_from_386();
         self.cold_water_from_32();
-        // The library's cased and arched openings shipped as `fixed` before
-        // `Operation::Opening` existed to say a door has no leaf, so a project
-        // that loaded one holds that copy and its vão divided the rooms it
-        // joins. The library now declares `opening`; a copy already in a file
-        // is brought to say the same on read, with no step for its owner. Only
-        // the shipped signature is touched — that name, a door, `fixed`, and
-        // the frame and casing parameters it was made with — so a family of
-        // another operation, or a fixed leaf of any other name, stands.
-        for (name, f) in self.families.iter_mut() {
-            let shipped_vao = matches!(name.as_str(), "Cased Opening" | "Arched Opening")
-                && f.category == crate::family::Category::Door
-                && f.operation == Some(Operation::Fixed)
-                && ["Frame Width", "Casing Width"].iter().all(|p| f.parameters.iter().any(|q| q.name == *p));
-            if shipped_vao {
-                f.operation = Some(Operation::Opening);
-            }
-        }
         // 58 to 59 (dimension types' narrow numbers) has no step. 59 to 60: a file from before revision systems has all its revisions in the one a project starts with.
         self.revisions_in_one_system();
         // 60 to 61 (the parameters every project has from the start) has no step: one of their names is the project's own.
